@@ -1,8 +1,58 @@
 import jax.numpy as jnp
 
 LU = 6378.137e3  # m, earth radius
-EARTH_MU = 3.986004418e14  # m^3/s^2, earth gravitational parameter
-TU = jnp.sqrt(LU**3 / EARTH_MU)  # s, canonical time unit
+MU_EARTH = 3.986004418e14  # m^3/s^2, earth gravitational parameter
+TU = jnp.sqrt(LU**3 / MU_EARTH)  # s, canonical time unit
+
+
+def nondimensionalize_rv(
+    r: jnp.ndarray, v: jnp.ndarray
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """
+    Nondimensionalize position and velocity vectors.
+
+    Parameters
+    ----------
+    r : Array
+        Position vector (m).
+    v : Array
+        Velocity vector (m/s).
+
+    Returns
+    -------
+    r_nd : Array
+        Nondimensionalized position vector (LU).
+    v_nd : Array
+        Nondimensionalized velocity vector (LU/TU).
+    """
+    r_nd = r / LU
+    v_nd = v * TU / LU
+    return r_nd, v_nd
+
+
+def dimensionalize_rv(
+    r_nd: jnp.ndarray, v_nd: jnp.ndarray
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """
+    Dimensionalize position and velocity vectors.
+
+    Parameters
+    ----------
+    r_nd : Array
+        Nondimensionalized position vector (LU).
+    v_nd : Array
+        Nondimensionalized velocity vector (LU/TU).
+
+    Returns
+    -------
+    r : Array
+        Position vector (m).
+    v : Array
+        Velocity vector (m/s).
+    """
+    r = r_nd * LU
+    v = v_nd * LU / TU
+    return r, v
 
 
 def nondimensionalize_cartesian(cart: jnp.ndarray) -> jnp.ndarray:

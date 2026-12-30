@@ -1,0 +1,119 @@
+import jax
+import jax.numpy as jnp
+from jax.numpy import cos, sin, sqrt, tan
+
+
+def gve_kep(state: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """
+    "Au+b" form of Gauss variational equations for Keplerian elements
+    [a e i Omega omega theta].
+
+    i.e. x_dot = A(x) * u + b(x)
+    where u is the acceleration vector in the LVLH frame.
+
+    Uses canonical units (LU, TU) for the state vector (mu = 1).
+
+    Parameters
+    ----------
+    state : Array
+        State vector in Keplerian elements.
+
+    Returns
+    -------
+    A : Array
+        A-matrix for Gauss variational equation.
+    b : Array
+        b-vector for Gauss variational equation.
+
+    """
+    # unpack state vector
+    a, e, i, _, omega, theta = state
+
+    # shorthand quantities
+    p = a * (1 - e**2)
+    r = p / (1 + e * cos(theta))
+    h = sqrt(p)
+
+    A = jnp.array(
+        [
+            [2 * a**2 / h * e * sin(theta), 2 * a**2 / h * p / r, 0],
+            [p * sin(theta) / h, ((p + r) * cos(theta) + r * e) / h, 0],
+            [0, 0, r * cos(theta + omega) / h],
+            [0, 0, r * sin(theta + omega) / (h * sin(i))],
+            [
+                -p / (e * h) * cos(theta),
+                (p + r) / (e * h) * sin(theta),
+                -r * sin(theta + omega) / (h * tan(i)),
+            ],
+            [1 / (e * h) * p * cos(theta), -1 / (e * h) * (p + r) * sin(theta), 0],
+        ],
+    )
+    b = jnp.array([0, 0, 0, 0, 0, h / r**2])
+
+    return A, b
+
+
+def gve_mee(state: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """
+    Gauss variational equation coefficients for
+    a-modified equinoctial elements under no additional perturbations.
+
+    i.e. [a f g h k L]
+
+    Uses canonical units (LU, TU) for the state vector (mu = 1).
+
+    Parameters
+    ----------
+    state : Array
+        State vector in modified equinoctial elements.
+
+    Returns
+    -------
+    A : Array
+        A-matrix for Gauss variational equation.
+    b : Array
+        b-vector for Gauss variational equation.
+
+    """
+    # unpack state vector
+    a, f, g, h, k, L = state
+
+    # convert SMA and ecc to p
+    p = a * (1 - f**2 - g**2)  # semi-latus rectum p = a(1 - e^2)
+
+    # shorthand quantities
+    q = 1 + f * cos(L) + g * sin(L)
+
+    leading_coefficient = 1 / q * sqrt(p)
+
+    # A-matrix
+    A = (
+        jnp.array(
+            [
+                [
+                    2 * a * q * (f * sin(L) - g * cos(L)) / (1 - f**2 - g**2),
+                    2 * a * q**2 / (1 - f**2 - g**2),
+                    0,
+                ],
+                [
+                    q * sin(L),
+                    (q + 1) * cos(L) + f,
+                    -g * (h * sin(L) - k * cos(L)),
+                ],
+                [
+                    -q * cos(L),
+                    (q + 1) * sin(L) + g,
+                    f * (h * sin(L) - k * cos(L)),
+                ],
+                [0, 0, cos(L) / 2 * (1 + h**2 + k**2)],
+                [0, 0, sin(L) / 2 * (1 + h**2 + k**2)],
+                [0, 0, h * sin(L) - k * cos(L)],
+            ],
+        )
+        * leading_coefficient
+    )
+
+    # b-vector
+    b = jnp.array([0, 0, 0, 0, 0, q**2 * sqrt(p) / p**2])
+
+    return A, b
