@@ -18,32 +18,51 @@ class ImpulseSequence:
 
     Attributes
     ----------
-    r0 : np.ndarray
+    r0 : Array
         Initial position vector.
-    v0 : np.ndarray
+    v0 : Array
         Initial velocity vector.
-    impulse_times : np.ndarray
+    impulse_times : Array
         Times of the impulses of size (n,)
-    impulse_dvs : np.ndarray
+    impulse_vals : Array
         Delta velocities for each impulse of size (n, 3)
     mu : float
         Gravitational parameter of the central body.
     """
 
-    r0: np.ndarray
-    v0: np.ndarray
-    impulse_times: np.ndarray
-    impulse_dvs: np.ndarray
+    r0: jax.Array
+    v0: jax.Array
+    impulse_times: jax.Array
+    impulse_vals: jax.Array
     mu: float
 
     def __post_init__(self):
         # Validate the input dimensions
         if self.impulse_times.ndim != 1:
             raise ValueError("impulse_times must be a 1D array.")
-        if self.impulse_dvs.ndim != 2 or self.impulse_dvs.shape[1] != 3:
-            raise ValueError("impulse_dvs must be a 2D array with shape (n, 3).")
-        if len(self.impulse_times) != len(self.impulse_dvs):
-            raise ValueError("impulse_times and impulse_dvs must have the same length.")
+        if self.impulse_vals.ndim != 2 or self.impulse_vals.shape[1] != 3:
+            raise ValueError("impulse_vals must be a 2D array with shape (n, 3).")
+        if len(self.impulse_times) != len(self.impulse_vals):
+            raise ValueError(
+                "impulse_times and impulse_vals must have the same length."
+            )
+
+    def __len__(self):
+        return len(self.impulse_times)
+
+    @property
+    def impulse_dvs(self) -> jax.Array:
+        """
+        Delta-v of each impulse.
+        """
+        return jnp.linalg.norm(self.impulse_vals, axis=1)
+
+    @property
+    def wait_times(self) -> jax.Array:
+        """
+        Wait times between impulses.
+        """
+        return jnp.diff(self.impulse_times, prepend=0)
 
     @property
     @jax.jit
@@ -64,7 +83,7 @@ class ImpulseSequence:
         r = self.r0
         v = self.v0
 
-        for dt, dv in zip(wait_times, self.impulse_dvs, strict=True):
+        for dt, dv in zip(wait_times, self.impulse_vals, strict=True):
             r, v = propagate_lagrange_dim(dt, r, v, self.mu)
             v += dv
 
@@ -74,16 +93,16 @@ class ImpulseSequence:
         return jnp.array(positions), jnp.array(velocities)
 
     def concatenate(
-        self, impulse_times: np.ndarray, impulse_dvs: np.ndarray
+        self, impulse_times: jax.Array, impulse_vals: jax.Array
     ) -> ImpulseSequence:
         """
         Concatenate a new sequence of impulses to the existing sequence.
 
         Parameters
         ----------
-        impulse_times : np.ndarray
+        impulse_times : Array
             Times of the new impulses.
-        impulse_dvs : np.ndarray
+        impulse_dvs : Array
             Delta velocities for each new impulse.
 
         Returns
@@ -94,10 +113,12 @@ class ImpulseSequence:
         # Validate the input dimensions
         if impulse_times.ndim != 1:
             raise ValueError("impulse_times must be a 1D array.")
-        if impulse_dvs.ndim != 2 or impulse_dvs.shape[1] != 3:
-            raise ValueError("impulse_dvs must be a 2D array with shape (n, 3).")
-        if len(impulse_times) != len(impulse_dvs):
-            raise ValueError("impulse_times and impulse_dvs must have the same length.")
+        if impulse_vals.ndim != 2 or impulse_vals.shape[1] != 3:
+            raise ValueError("impulse_vals must be a 2D array with shape (n, 3).")
+        if len(impulse_times) != len(impulse_vals):
+            raise ValueError(
+                "impulse_times and impulse_vals must have the same length."
+            )
 
         # validate that the new impulse times are after the last existing impulse time
         if len(self.impulse_times) > 0 and impulse_times[0] <= self.impulse_times[-1]:
@@ -107,23 +128,23 @@ class ImpulseSequence:
 
         # Concatenate the new impulses to the existing ones
         new_impulse_times = np.concatenate([self.impulse_times, impulse_times])
-        new_impulse_dvs = np.concatenate([self.impulse_dvs, impulse_dvs])
+        new_impulse_vals = np.concatenate([self.impulse_vals, impulse_vals])
 
         return ImpulseSequence(
             r0=self.r0,
             v0=self.v0,
             impulse_times=new_impulse_times,
-            impulse_dvs=new_impulse_dvs,
+            impulse_vals=new_impulse_vals,
             mu=self.mu,
         )
 
-    def sample_trajectory(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def sample_trajectory(self, t: jax.Array) -> tuple[np.ndarray, np.ndarray]:
         """
         Sample the trajectory of the spacecraft at specified times.
 
         Parameters
         ----------
-        t : np.ndarray
+        t : Array
             Times at which to sample the trajectory.
 
         Returns
@@ -165,14 +186,14 @@ class ImpulseSequence:
             velocities.append(v)
         return np.array(positions), np.array(velocities)
 
-    def plot_trajectory(self, t: np.ndarray, save_path: str | None = None):
+    def plot_trajectory(self, t: jax.Array, save_path: str | None = None):
         """
         Plot the trajectory of the spacecraft in 3D,
         showing impulses as points along the trajectory.
 
         Parameters
         ----------
-        t : np.ndarray
+        t : Array
             Times at which to sample the trajectory.
         """
         plt.style.use("ilf.plotstyle")

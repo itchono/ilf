@@ -15,7 +15,7 @@ Tf = 2 * np.pi * np.sqrt(ending_radius**3 / MU_EARTH)  # period of ending orbit
 
 impulse_times, impulse_dvs = hohmann_transfer(starting_radius, ending_radius, MU_EARTH)
 
-impulse_dvs = np.array(
+impulse_vals = np.array(
     [
         [0, impulse_dvs[0], 0],
         [0, -impulse_dvs[1], 0],
@@ -23,6 +23,6 @@ impulse_dvs = np.array(
 )
 
 times = np.linspace(-T0, impulse_times[1] + Tf, 200)
-seq = ImpulseSequence(r0, v0, impulse_times, impulse_dvs, MU_EARTH)
+seq = ImpulseSequence(r0, v0, impulse_times, impulse_vals, MU_EARTH)
 
 seq.plot_trajectory(times)

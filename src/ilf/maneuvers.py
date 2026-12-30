@@ -16,9 +16,9 @@ def hohmann_transfer(r1: float, r2: float, mu: float) -> tuple[np.ndarray, np.nd
 
     Returns
     -------
-    times : np.ndarray
+    times : Array
         Times of the impulses (s) (shape (2,)).
-    delta_vs : np.ndarray
+    delta_vs : Array
         Delta velocities for each impulse (m/s) (shape (2,)),
         in the velocity direction of the orbit at the impulse time.
     """

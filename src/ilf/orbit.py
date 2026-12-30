@@ -1,8 +1,16 @@
 import jax
 import jax.numpy as jnp
 
+from .converters import (
+    cartesian_to_keplerian,
+    cartesian_to_mee,
+    keplerian_to_cartesian,
+    mee_to_cartesian,
+)
+
 STUMP_EPS = 1e-5
 ROOTFIND_TOL = 1e-9
+ROOTFIND_MAXITER = 100
 
 
 def stumpuff_s(z: float) -> float:
@@ -103,20 +111,26 @@ def universal_anomaly(dt: float, r0_vec: jax.Array, v0_vec: jax.Array):
 
         return r0 + r0 * vr0 * chi * (1 - z * s_z) + (1 - alpha * r0) * chi**2 * c_z
 
-    def while_loop_body(chi):
+    def while_loop_body(carry: tuple[float, int]):
         # Newton's method iteration
-        f_val = func(chi)
-        f_deriv = func_deriv(chi)
-        return chi - f_val / f_deriv
+        chi, itercount = carry
 
-    def while_cond(chi):
-        # Continue iterating until the newton step is small enough
         f_val = func(chi)
         f_deriv = func_deriv(chi)
-        return jnp.abs(f_val / f_deriv) > ROOTFIND_TOL
+        return chi - f_val / f_deriv, itercount + 1
+
+    def while_cond(carry: tuple[float, int]):
+        # Continue iterating until the newton step is small enough or we reach maxiters
+        chi, itercount = carry
+        f_val = func(chi)
+        f_deriv = func_deriv(chi)
+
+        not_converged = jnp.abs(f_val / f_deriv) > ROOTFIND_TOL
+        not_max_iter = itercount < ROOTFIND_MAXITER
+        return not_converged & not_max_iter
 
     # Use jax.lax.while_loop to perform the Newton's method iteration
-    chi_final = jax.lax.while_loop(while_cond, while_loop_body, chi_guess)
+    chi_final, _ = jax.lax.while_loop(while_cond, while_loop_body, (chi_guess, 0))
     return chi_final
 
 
@@ -204,7 +218,43 @@ def propagate_lagrange_dim(dt: float, r0_vec: jax.Array, v0_vec: jax.Array, mu: 
     return r_final, v_final
 
 
-def time_since_periapsis(kep: jax.Array, mu: float) -> float:
+@jax.jit
+def propagate_lagrange_cart(dt: float, state: jax.Array):
+    """
+    Propagate a non-dimensional 6-element Cartesian state vector using Lagrange coefficients.
+    """
+    r0_vec = state[:3]
+    v0_vec = state[3:]
+
+    r_final, v_final = propagate_lagrange(dt, r0_vec, v0_vec)
+    return jnp.concatenate([r_final, v_final])
+
+
+@jax.jit
+def propagate_lagrange_kep(dt: float, state: jax.Array):
+    """
+    Propagate a non-dimensional 6-element Keplerian state vector using Lagrange coefficients.
+    """
+    cart0 = keplerian_to_cartesian(state, 1.0)
+    r0_vec = cart0[:3]
+    v0_vec = cart0[3:]
+    r_final, v_final = propagate_lagrange(dt, r0_vec, v0_vec)
+    return cartesian_to_keplerian(jnp.concatenate([r_final, v_final]), 1.0)
+
+
+@jax.jit
+def propagate_lagrange_mee(dt: float, state: jax.Array):
+    """
+    Propagate a non-dimensional 6-element MEE state vector using Lagrange coefficients.
+    """
+    cart0 = mee_to_cartesian(state, 1.0)
+    r0_vec = cart0[:3]
+    v0_vec = cart0[3:]
+    r_final, v_final = propagate_lagrange(dt, r0_vec, v0_vec)
+    return cartesian_to_mee(jnp.concatenate([r_final, v_final]), 1.0)
+
+
+def time_since_periapsis(kep: jax.Array) -> float:
     """
     Compute the time since periapsis passage for a given set of Keplerian elements.
 
@@ -212,8 +262,6 @@ def time_since_periapsis(kep: jax.Array, mu: float) -> float:
     ----------
     kep : np.ndarray
         Keplerian elements [a, e, i, Omega, omega, theta]
-    mu : float
-        Gravitational parameter of the central body.
 
     Returns
     -------
@@ -224,7 +272,7 @@ def time_since_periapsis(kep: jax.Array, mu: float) -> float:
     a, e, *_, theta = kep
 
     # compute mean motion
-    n = jnp.sqrt(mu / a**3)
+    n = jnp.sqrt(1 / a**3)
 
     # compute E
     E = 2 * jnp.arctan(jnp.tan(theta / 2) / jnp.sqrt((1 + e) / (1 - e)))
@@ -232,3 +280,29 @@ def time_since_periapsis(kep: jax.Array, mu: float) -> float:
     M = E - e * jnp.sin(E)
     # compute time since periapsis
     return M / n
+
+
+def sma_from_state(r_vec: jax.Array, v_vec: jax.Array) -> float:
+    """
+    Compute the semi-major axis from position and velocity vectors.
+
+    Parameters
+    ----------
+    r_vec : jax.Array
+        Position vector (LU).
+    v_vec : jax.Array
+        Velocity vector (LU/TU).
+
+    Returns
+    -------
+    float
+        Semi-major axis (LU).
+    """
+    r = jnp.linalg.norm(r_vec)
+    v = jnp.linalg.norm(v_vec)
+    return 1 / (2 / r - v**2)
+
+
+def eccentricity_vec(r: jnp.ndarray, v: jnp.ndarray) -> jnp.ndarray:
+    """Eccentricity vector, assuming mu = 1 (nondimensionalized)."""
+    return jnp.cross(v, jnp.cross(r, v)) - r / jnp.linalg.norm(r)

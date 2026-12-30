@@ -26,14 +26,14 @@ def test_impulse_sequence():
     )  # shift impulse times to be after one half orbit of starting orbit
 
     # modify impulse dvs to be in given coordinate system
-    impulse_dvs = np.array(
+    impulse_vals = np.array(
         [
             [0, -impulse_dvs[0], 0],
             [0, impulse_dvs[1], 0],
         ]
     )  # hack: we are half an orbit ahead, so everything is backwards
 
-    seq = ImpulseSequence(r0, v0, impulse_times, impulse_dvs, MU_EARTH)
+    seq = ImpulseSequence(r0, v0, impulse_times, impulse_vals, MU_EARTH)
 
     positions, velocities = seq.pos_vel_at_impulses
 

@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 from jax.tree_util import register_dataclass
 
+from ..converters import rot_lvlh_inertial
 from ..gve import gve_kep, gve_mee
 
 
@@ -15,10 +16,28 @@ class ContinuousGuidance(ABC):
     Representing continuous guidance law for a low-thrust spacecraft.
 
     Assumes a control-Lyapunov function based guidance law.
+
+    Assume that all operations are done in nondimensional units.
+
+    Parameters are given dimensionally, but we run a nondimensionalization step before running any sim,
+    this is done in the __post_init__ method of subclasses, must set the _is_dimensional guard
+    to False after nondimensionalization.
     """
 
     params: dict[str, float]
-    state_type: Literal["cartesian", "kep", "mee"]
+    _is_dimensional: bool = True
+
+    @property
+    @abstractmethod
+    def state_type(self) -> Literal["cartesian", "kep", "mee"]:
+        """
+        The type of state representation used by the guidance law.
+
+        Returns
+        -------
+        Literal["cartesian", "kep", "mee"]
+            The state representation type.
+        """
 
     @abstractmethod
     def clf(self, state: jax.Array, target: jax.Array) -> float:
@@ -55,7 +74,7 @@ class ContinuousGuidance(ABC):
         match self.state_type:
             case "cartesian":
                 # Cartesian: we want A.T @ g to return g[3:6]
-                return jnp.block([[jnp.zeros(3, 3), jnp.eye(3)]])
+                return jnp.block([[jnp.zeros((3, 3))], [jnp.eye(3)]])
             case "kep":
                 # Use Gauss variational equations
                 A, _ = gve_kep(state)
@@ -130,7 +149,28 @@ class ContinuousGuidance(ABC):
         float
             The effectivity of the guidance law.
         """
-        return jnp.linalg.norm(self.clf_gradient(state, target))
+        return -jnp.linalg.norm(self.clf_gradient(state, target))
+
+    def augment_target(self, state: jax.Array, target: jax.Array) -> jax.Array:
+        """
+        Augment the target state with additional information if needed.
+
+        By default, don't do any augmentation. Subclasses can override this
+        to get functionality such as phasing.
+
+        Parameters
+        ----------
+        state : jax.Array
+            The current state of the spacecraft.
+        target : jax.Array
+            The target state of the spacecraft.
+
+        Returns
+        -------
+        jax.Array
+            The augmented target state.
+        """
+        return target  # Default implementation does nothing; override in subclasses if needed
 
     def thrust_direction(self, state: jax.Array, target: jax.Array) -> jax.Array:
         """
@@ -146,12 +186,26 @@ class ContinuousGuidance(ABC):
         Returns
         -------
         jax.Array
-            The thrust direction vector (unit magnitude).
+            The thrust direction vector (unit magnitude) in the **LVLH** frame (for GVE dynamics).
         """
+        # augmentation
+        target = self.augment_target(state, target)
+
         grad = self.clf_gradient(state, target)
-        return -grad / (jnp.linalg.norm(grad) + 1e-12)  # avoid division by zero
+        thrust_dir = -grad / (jnp.linalg.norm(grad) + 1e-12)  # avoid division by zero
+
+        # apply conversions if needed
+        if self.state_type == "kep" or self.state_type == "mee":
+            # we are already in LVLH frame for GVE dynamics, so no conversion needed
+            return thrust_dir
+        elif self.state_type == "cartesian":
+            # rotate from inertial frame to LVLH frame for GVE dynamics
+            C_OI = rot_lvlh_inertial(state)
+            return C_OI @ thrust_dir
 
 
 register_dataclass(
-    ContinuousGuidance, data_fields=["params"], meta_fields=["state_type"]
+    ContinuousGuidance,
+    data_fields=["params"],
+    meta_fields=["_is_dimensional"],
 )
