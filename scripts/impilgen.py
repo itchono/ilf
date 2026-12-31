@@ -1,34 +1,123 @@
-import numpy as np
+"""Impulsive Ilgen (MEE) demo on the paper test case.
 
+Converts the paper's Keplerian demonstration states to modified equinoctial
+elements, runs ``ImpIlgen`` on them, prints concise metrics, and saves a
+headless trajectory PDF.
+"""
+
+import argparse
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+import jax.numpy as jnp
+import numpy as np
+from matplotlib import pyplot as plt
+
+from ilf.converters import keplerian_to_mee
 from ilf.guidance import ImpIlgen
 from ilf.sim import propagate_discrete_guidance
 
-kep0 = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
-kept = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
-
-W = np.diag([1.0, 1.0, 1.0, 1.0, 1.0])
+KEP0 = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
+KEPT = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
 
 
-impilgen = ImpIlgen(
-    params={
-        "W": W,
-        "kp": 100,
-        "wp": 1.0,
-        "rp_min": 6878e3,
-    },
-    gamma=50.0,
-)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run the impulsive Ilgen (MEE) demo on the paper test case and "
+            "save a trajectory PDF."
+        )
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("outputs"),
+        help="Directory for the output PDF. Default: outputs/.",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=50.0,
+        help="Discrete guidance LM parameter gamma. Default: 50.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=50,
+        help="Maximum number of impulses. Default: 50.",
+    )
+    parser.add_argument(
+        "--conv-tol",
+        type=float,
+        default=1e-6,
+        help="CLF convergence tolerance. Default: 1e-6.",
+    )
+    parser.add_argument(
+        "--show",
+        action="store_true",
+        help="Show the trajectory plot after saving (opt-in).",
+    )
+    args = parser.parse_args(argv)
+    if args.max_steps < 1:
+        parser.error("--max-steps must be >= 1")
+    return args
 
 
-impulses, clf_values = propagate_discrete_guidance(
-    initial_state=kep0,
-    target_state=kept,
-    guidance=impilgen,
-    conv_tol=1e-6,
-    max_steps=10,
-)
-print(f"Final Lyapunov function value: {clf_values[-1]:.6e}")
+def main(argv: list[str] | None = None) -> None:
+    """Run the demo, print metrics, and save the trajectory figure."""
+    args = parse_args(argv)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
 
-t = np.linspace(0, impulses.impulse_times[-1], 500)
+    mee0 = keplerian_to_mee(jnp.asarray(KEP0))
+    meet = keplerian_to_mee(jnp.asarray(KEPT))
 
-impulses.plot_trajectory(t)
+    impilgen = ImpIlgen(
+        params={
+            "W": np.diag([1.0, 1.0, 1.0, 1.0, 1.0]),
+            "kp": 100.0,
+            "wp": 1.0,
+            "rp_min": 6878e3,
+        },
+        gamma=args.gamma,
+    )
+
+    impulses, clf_values = propagate_discrete_guidance(
+        initial_state=mee0,
+        target_state=meet,
+        guidance=impilgen,
+        conv_tol=args.conv_tol,
+        max_steps=args.max_steps,
+    )
+
+    n_impulses = len(impulses)
+    total_dv = float(impulses.total_dv) if n_impulses else 0.0
+    total_tof = float(impulses.total_tof) if n_impulses else 0.0
+    initial_clf = float(clf_values[0])
+    final_clf = float(clf_values[-1])
+
+    print(f"Impulses: {n_impulses}")
+    print(f"Total delta-v: {total_dv:.2f} m/s")
+    print(f"Total ToF: {total_tof:.2f} s ({total_tof / 3600.0:.3f} h)")
+    print(f"Initial CLF: {initial_clf:.6e}")
+    print(f"Final CLF: {final_clf:.6e}")
+    print(f"Converged: {final_clf < args.conv_tol}")
+
+    if n_impulses > 0:
+        t = np.linspace(0.0, total_tof, 500)
+        save_path = args.output_dir / "impilgen_trajectory.pdf"
+        impulses.plot_trajectory(t, save_path=str(save_path), show=False)
+        # ``plot_trajectory`` defers savefig to a close_event that Agg does
+        # not emit, so save the current figure explicitly before closing.
+        plt.gcf().savefig(save_path, dpi=300, bbox_inches="tight")
+        if args.show:
+            plt.show()
+        plt.close("all")
+        print(f"Wrote {save_path}")
+
+
+if __name__ == "__main__":
+    main()

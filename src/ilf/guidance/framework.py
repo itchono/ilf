@@ -262,13 +262,13 @@ class DiscreteGuidance(ContinuousGuidance):
             case "kep":
                 theta = var  # true anomaly from now
                 propagated_state = jnp.concatenate(
-                    [state[:5], jnp.array([theta + state[6]])]
+                    [state[:5], jnp.array([theta + state[5]])]
                 )
 
             case "mee":
                 truelong = var  # true longitude from now
                 propagated_state = jnp.concatenate(
-                    [state[:5], jnp.array([truelong + state[6]])]
+                    [state[:5], jnp.array([truelong + state[5]])]
                 )
 
         return self.effectivity(propagated_state, target)
