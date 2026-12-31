@@ -8,9 +8,13 @@ kept as explicit constants so the formulas can be reused with another body or
 scaling if desired.
 
 The MEE/LVLH acceleration and secular Keplerian rates are adapted from
-``hindsight/dynamics/j2.py`` (same author).
+``hindsight/dynamics/j2.py`` (same author). Cartesian two-body+J2 states are
+propagated with diffrax adaptive integration (:func:`propagate_j2`).
 """
 
+from typing import NamedTuple
+
+import diffrax as dfx
 import jax
 import jax.numpy as jnp
 
@@ -19,6 +23,90 @@ from .nondim import LU
 J2_EARTH = 1.08262668e-3
 R_EARTH = 6378.137e3  # m, Earth equatorial radius
 R_BODY_ND = R_EARTH / LU  # 1.0 in ILF canonical units
+
+# Integer propagation status codes. Ordered so that larger failure codes are
+# more severe when aggregating over several propagations.
+STATUS_OK = 0
+STATUS_DT_ZERO = 1
+STATUS_MAX_STEPS = 2
+STATUS_SOLVER_FAILED = 3
+STATUS_NONFINITE = 4
+STATUS_INVALID_DT = 5
+
+_STATUS_NAMES = {
+    STATUS_OK: "ok",
+    STATUS_DT_ZERO: "dt_zero",
+    STATUS_MAX_STEPS: "max_steps",
+    STATUS_SOLVER_FAILED: "solver_failed",
+    STATUS_NONFINITE: "nonfinite",
+    STATUS_INVALID_DT: "invalid_dt",
+}
+
+_SOLVERS = {
+    "Tsit5": dfx.Tsit5,
+    "Dopri5": dfx.Dopri5,
+    "Dopri8": dfx.Dopri8,
+    "Bosh3": dfx.Bosh3,
+}
+
+
+def status_name(status_code: int | jax.Array) -> str:
+    """
+    Return the human-readable name for a propagation status code.
+
+    Parameters
+    ----------
+    status_code : int or jax.Array
+        Integer status code produced by :func:`propagate_j2` (concrete; not a
+        traced value).
+
+    Returns
+    -------
+    str
+        Status name, e.g. ``"ok"``, ``"dt_zero"``, ``"max_steps"``,
+        ``"nonfinite"``.
+    """
+    return _STATUS_NAMES[int(status_code)]
+
+
+class J2PropagationResult(NamedTuple):
+    """
+    Result of :func:`propagate_j2`.
+
+    Attributes
+    ----------
+    state : jax.Array
+        Final canonical Cartesian state ``[x, y, z, vx, vy, vz]``. On failure
+        this is the unchanged input state, never an unreported NaN state.
+    success : jax.Array
+        Boolean scalar; true only when the solve reached ``dt`` with a finite
+        state (status ``"ok"`` or ``"dt_zero"``).
+    status_code : jax.Array
+        Integer status code (``STATUS_*`` constants). JAX-traceable, so it
+        can be carried through jitted ``lax.scan``/``lax.cond`` code.
+    n_steps : jax.Array
+        Number of solver steps taken (accepted plus rejected).
+    n_rejected : jax.Array
+        Number of rejected solver steps.
+
+    Notes
+    -----
+    ``status`` is a property that maps ``status_code`` to a human-readable
+    string (``"ok"``, ``"dt_zero"``, ``"max_steps"``, ``"solver_failed"``,
+    ``"nonfinite"``, ``"invalid_dt"``) for concrete results. Inside traced
+    code use ``status_code`` instead.
+    """
+
+    state: jax.Array
+    success: jax.Array
+    status_code: jax.Array
+    n_steps: jax.Array
+    n_rejected: jax.Array
+
+    @property
+    def status(self) -> str:
+        """Human-readable status name for a concrete result."""
+        return status_name(self.status_code)
 
 
 def j2_accel_cart(
@@ -169,13 +257,33 @@ def kep_secular_j2(
     return jnp.array([0.0, 0.0, 0.0, d_raan, d_argp, 0.0])
 
 
-def _cartesian_rhs(
+def cartesian_j2_rhs(
     state_cart: jax.Array,
     mu: float = 1.0,
     j2: float = J2_EARTH,
     r_body: float = R_BODY_ND,
 ) -> jax.Array:
-    """Two-body plus J2 Cartesian equations of motion (canonical units)."""
+    """
+    Two-body plus J2 Cartesian equations of motion (canonical units).
+
+    Parameters
+    ----------
+    state_cart : jax.Array
+        Canonical Cartesian state ``[x, y, z, vx, vy, vz]``.
+    mu : float, optional
+        Canonical gravitational parameter. Default is 1.0.
+    j2 : float, optional
+        J2 coefficient; ``0.0`` disables the perturbation. Default is
+        ``J2_EARTH``.
+    r_body : float, optional
+        Body equatorial radius in canonical length units. Default is
+        ``R_EARTH / LU``.
+
+    Returns
+    -------
+    jax.Array
+        Time derivative ``[vx, vy, vz, ax, ay, az]`` in canonical units.
+    """
     r = state_cart[:3]
     v = state_cart[3:]
     r_norm = jnp.linalg.norm(r)
@@ -183,6 +291,192 @@ def _cartesian_rhs(
         state_cart, mu=mu, j2=j2, r_body=r_body
     )
     return jnp.concatenate([v, accel])
+
+
+@jax.jit(
+    static_argnames=(
+        "j2",
+        "mu",
+        "r_body",
+        "rtol",
+        "atol",
+        "max_steps",
+        "solver",
+    )
+)
+def propagate_j2(
+    dt: float,
+    cart0: jax.Array,
+    *,
+    j2: float = J2_EARTH,
+    mu: float = 1.0,
+    r_body: float = R_EARTH / LU,
+    rtol: float = 1e-8,
+    atol: float = 1e-8,
+    max_steps: int = 4096,
+    solver: str = "Tsit5",
+) -> J2PropagationResult:
+    """
+    Propagate a canonical Cartesian state under two-body + J2 adaptively.
+
+    Uses diffrax with ``ODETerm``, an explicit Runge-Kutta solver (``Tsit5``
+    by default), a ``PIDController(rtol=rtol, atol=atol, pcoeff=0.2,
+    icoeff=0.4)``, ``SaveAt(t1=True)``, and ``throw=False``. The initial step
+    size is ``sign(dt) * min(|dt|, T / 10)``, where ``T`` is the osculating
+    two-body period (falling back to the radius time scale for unbound states).
+
+    Parameters
+    ----------
+    dt : float
+        Propagation interval in canonical time units (``TU``). May be
+        negative for backward integration; zero returns the input state.
+    cart0 : jax.Array
+        Canonical Cartesian state ``[x, y, z, vx, vy, vz]``.
+    j2 : float, optional
+        J2 coefficient; ``0.0`` disables the perturbation. Static for JIT.
+        Default is ``J2_EARTH``.
+    mu : float, optional
+        Canonical gravitational parameter. Static for JIT. Default is 1.0.
+    r_body : float, optional
+        Body equatorial radius in canonical length units. Static for JIT.
+        Default is ``R_EARTH / LU``.
+    rtol : float, optional
+        Relative tolerance of the adaptive step-size controller. Static for
+        JIT. Default is 1e-8.
+    atol : float, optional
+        Absolute tolerance of the adaptive step-size controller. Static for
+        JIT. Default is 1e-8.
+    max_steps : int, optional
+        Maximum number of solver steps before reporting a ``"max_steps"``
+        failure. Static for JIT. Default is 4096.
+    solver : {"Tsit5", "Dopri5", "Dopri8", "Bosh3"}, optional
+        Diffrax explicit Runge-Kutta solver name. Static for JIT. Default is
+        ``"Tsit5"``.
+
+    Returns
+    -------
+    J2PropagationResult
+        Namedtuple ``(state, success, status_code, n_steps, n_rejected)``;
+        ``status`` is a human-readable property (``"ok"``, ``"dt_zero"``,
+        ``"max_steps"``, ``"solver_failed"``, ``"nonfinite"``,
+        ``"invalid_dt"``).
+
+    Notes
+    -----
+    Failures are explicit and never silently propagate NaN or a partial
+    trajectory: on any failure the returned ``state`` is the unchanged input
+    ``cart0`` and ``success`` is false. ``dt == 0`` returns ``cart0`` with
+    ``success=True`` and status ``"dt_zero"``.
+
+    All arguments except ``dt`` and ``cart0`` are static for JIT, and the
+    result is a JAX pytree, so this function can be called inside jitted
+    ``lax.scan``/``lax.cond`` bodies. Inside traced code use
+    ``result.status_code`` (integer array), not the string ``result.status``.
+    """
+    if solver not in _SOLVERS:
+        raise ValueError(
+            f"Unknown solver {solver!r}; expected one of {tuple(_SOLVERS)}."
+        )
+    if max_steps < 1:
+        raise ValueError("max_steps must be >= 1")
+    if rtol <= 0.0 or atol <= 0.0:
+        raise ValueError("rtol and atol must be > 0")
+    if mu <= 0.0:
+        raise ValueError("mu must be > 0")
+
+    dt = jnp.asarray(dt)
+    cart0 = jnp.asarray(cart0)
+    finite_dt = jnp.isfinite(dt)
+    r0 = jnp.linalg.norm(cart0[:3])
+    finite_state = jnp.all(jnp.isfinite(cart0)) & (r0 > 0.0)
+    valid = finite_dt & finite_state
+
+    def invalid_branch(y0: jax.Array) -> J2PropagationResult:
+        code = jnp.where(
+            finite_dt,
+            jnp.int32(STATUS_NONFINITE),
+            jnp.int32(STATUS_INVALID_DT),
+        )
+        return J2PropagationResult(
+            state=y0,
+            success=jnp.asarray(False, dtype=jnp.bool_),
+            status_code=code,
+            n_steps=jnp.asarray(0, dtype=jnp.int32),
+            n_rejected=jnp.asarray(0, dtype=jnp.int32),
+        )
+
+    def valid_branch(y0: jax.Array) -> J2PropagationResult:
+        r_mag = jnp.linalg.norm(y0[:3])
+        v2 = jnp.dot(y0[3:], y0[3:])
+        energy = 0.5 * v2 - mu / r_mag
+        a = jnp.where(energy < 0.0, -mu / (2.0 * energy), r_mag)
+        period = 2.0 * jnp.pi * jnp.sqrt(jnp.maximum(a, 1e-12) ** 3 / mu)
+        dt_abs = jnp.abs(dt)
+        dt0_mag = jnp.minimum(dt_abs, period / 10.0)
+        dt0_mag = jnp.where(dt0_mag > 0.0, dt0_mag, dt_abs)
+        dt0 = jnp.sign(dt) * dt0_mag
+
+        def zero_branch(y: jax.Array) -> J2PropagationResult:
+            return J2PropagationResult(
+                state=y,
+                success=jnp.asarray(True, dtype=jnp.bool_),
+                status_code=jnp.int32(STATUS_DT_ZERO),
+                n_steps=jnp.asarray(0, dtype=jnp.int32),
+                n_rejected=jnp.asarray(0, dtype=jnp.int32),
+            )
+
+        def solve_branch(y: jax.Array) -> J2PropagationResult:
+            def rhs(t, y_, args):
+                return cartesian_j2_rhs(y_, mu=mu, j2=args, r_body=r_body)
+
+            term = dfx.ODETerm(rhs)
+            controller = dfx.PIDController(
+                rtol=rtol, atol=atol, pcoeff=0.2, icoeff=0.4
+            )
+            sol = dfx.diffeqsolve(
+                term,
+                _SOLVERS[solver](),
+                jnp.asarray(0.0),
+                dt,
+                dt0,
+                y,
+                args=jnp.asarray(j2),
+                saveat=dfx.SaveAt(t1=True),
+                stepsize_controller=controller,
+                max_steps=max_steps,
+                throw=False,
+            )
+            y_final = sol.ys[0]
+            reached = sol.result == dfx.RESULTS.successful
+            finite_out = jnp.all(jnp.isfinite(y_final))
+            is_max_steps = sol.result == dfx.RESULTS.max_steps_reached
+            code = jnp.where(
+                ~reached,
+                jnp.where(
+                    is_max_steps,
+                    jnp.int32(STATUS_MAX_STEPS),
+                    jnp.int32(STATUS_SOLVER_FAILED),
+                ),
+                jnp.where(
+                    finite_out,
+                    jnp.int32(STATUS_OK),
+                    jnp.int32(STATUS_NONFINITE),
+                ),
+            )
+            ok = reached & finite_out
+            return J2PropagationResult(
+                state=jnp.where(ok, y_final, y),
+                success=ok,
+                status_code=code,
+                n_steps=jnp.asarray(sol.stats["num_steps"], dtype=jnp.int32),
+                n_rejected=jnp.asarray(
+                    sol.stats["num_rejected_steps"], dtype=jnp.int32
+                ),
+            )
+
+        return jax.lax.cond(dt == 0.0, zero_branch, solve_branch, y0)
+
+    return jax.lax.cond(valid, valid_branch, invalid_branch, cart0)
 
 
 @jax.jit(static_argnames=("n_substeps",))
@@ -226,7 +520,7 @@ def propagate_rk4_j2(
     h = dt / n_substeps
 
     def rhs(state: jax.Array) -> jax.Array:
-        return _cartesian_rhs(state, mu=mu, j2=j2, r_body=r_body)
+        return cartesian_j2_rhs(state, mu=mu, j2=j2, r_body=r_body)
 
     def rk4_step(state: jax.Array, _) -> tuple[jax.Array, None]:
         k1 = rhs(state)

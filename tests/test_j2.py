@@ -20,10 +20,17 @@ from ilf.guidance import IQLaw
 from ilf.j2 import (
     J2_EARTH,
     R_EARTH,
+    STATUS_DT_ZERO,
+    STATUS_INVALID_DT,
+    STATUS_MAX_STEPS,
+    STATUS_NONFINITE,
+    STATUS_OK,
+    J2PropagationResult,
+    cartesian_j2_rhs,
     j2_accel_cart,
     kep_secular_j2,
     mee_j2_lvlh,
-    propagate_rk4_j2,
+    propagate_j2,
 )
 from ilf.nondim import LU
 from ilf.orbit import propagate_lagrange_cart
@@ -184,9 +191,11 @@ def test_kep_secular_j2_matches_numerical_drift():
     period = 2 * np.pi * np.sqrt(kep0[0] ** 3)
     n_orbits = 10
     tof = n_orbits * period
-    n_substeps = 128 * n_orbits
 
-    cart_final = np.asarray(propagate_rk4_j2(tof, cart0, n_substeps=n_substeps))
+    result = propagate_j2(tof, cart0)
+    assert result.status == "ok"
+    assert bool(result.success)
+    cart_final = np.asarray(result.state)
     kep_final = np.asarray(cartesian_to_keplerian(cart_final, 1.0))
 
     rates = np.asarray(kep_secular_j2(kep0))
@@ -207,33 +216,207 @@ def test_kep_secular_j2_matches_numerical_drift():
         [1.2, 0.12, 1.1, -0.4, 1.3, 2.2],
     ],
 )
-def test_rk4_j2_zero_matches_lagrange(kep):
+def test_propagate_j2_zero_matches_lagrange(kep):
     kep_arr = np.asarray(kep, dtype=float)
     cart0 = jnp.asarray(keplerian_to_cartesian(kep_arr, 1.0))
     period = 2.0 * np.pi * np.sqrt(kep_arr[0] ** 3)
     dt = 0.5 * period
-    got = np.asarray(propagate_rk4_j2(dt, cart0, n_substeps=128, j2=0.0))
+    result = propagate_j2(dt, cart0, j2=0.0)
+    assert result.status == "ok"
+    assert bool(result.success)
+    got = np.asarray(result.state)
     ref = np.asarray(propagate_lagrange_cart(dt, cart0))
     rel_err = np.linalg.norm(got - ref) / np.linalg.norm(ref)
     assert rel_err < 1e-6
 
 
-def test_rk4_j2_step_refinement_converges():
+def test_cartesian_j2_rhs_two_body_and_j2():
+    state = jnp.asarray([1.2, -0.3, 0.8, 0.1, 0.2, 0.3])
+    r = np.asarray(state[:3])
+    expected = np.concatenate(
+        [
+            np.asarray(state[3:]),
+            -r / np.linalg.norm(r) ** 3
+            + np.asarray(j2_accel_cart(state, mu=1.0, j2=J2_EARTH)),
+        ]
+    )
+    rhs = np.asarray(cartesian_j2_rhs(state, mu=1.0, j2=J2_EARTH))
+    assert np.allclose(rhs, expected, rtol=1e-14, atol=1e-16)
+    rhs_two_body = np.asarray(cartesian_j2_rhs(state, mu=1.0, j2=0.0))
+    assert np.allclose(
+        rhs_two_body[3:], -r / np.linalg.norm(r) ** 3, rtol=1e-14, atol=1e-16
+    )
+
+
+def test_propagate_j2_tolerance_refinement_converges():
     kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
     cart0 = jnp.asarray(keplerian_to_cartesian(kep0, 1.0))
     period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
 
-    reference = np.asarray(propagate_rk4_j2(period, cart0, n_substeps=1024))
-    ref_norm = np.linalg.norm(reference)
-    errors = {}
-    for n_substeps in (32, 64, 128):
-        got = np.asarray(propagate_rk4_j2(period, cart0, n_substeps=n_substeps))
-        errors[n_substeps] = np.linalg.norm(got - reference) / ref_norm
+    reference = propagate_j2(period, cart0, rtol=1e-10, atol=1e-10)
+    assert reference.status == "ok"
+    ref_state = np.asarray(reference.state)
+    ref_norm = np.linalg.norm(ref_state)
 
-    assert errors[128] < errors[64] < errors[32]
-    assert errors[32] / errors[64] > 8.0
-    assert errors[64] / errors[128] > 8.0
-    assert errors[128] < 1e-5
+    errors = {}
+    steps = {}
+    for tol in (1e-4, 1e-6, 1e-8):
+        result = propagate_j2(period, cart0, rtol=tol, atol=tol)
+        assert result.status == "ok"
+        got = np.asarray(result.state)
+        errors[tol] = np.linalg.norm(got - ref_state) / ref_norm
+        steps[tol] = int(result.n_steps)
+
+    assert errors[1e-8] < errors[1e-6] < errors[1e-4]
+    assert errors[1e-8] < 1e-5
+    assert errors[1e-6] < 1e-4
+    assert steps[1e-4] < steps[1e-6] < steps[1e-8]
+
+
+def test_propagate_j2_dt_zero_returns_identity():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = jnp.asarray(keplerian_to_cartesian(kep0, 1.0))
+    result = propagate_j2(0.0, cart0)
+    assert isinstance(result, J2PropagationResult)
+    assert result.status == "dt_zero"
+    assert bool(result.success)
+    assert int(result.status_code) == STATUS_DT_ZERO
+    assert int(result.n_steps) == 0
+    assert int(result.n_rejected) == 0
+    assert np.array_equal(np.asarray(result.state), np.asarray(cart0))
+
+
+def test_propagate_j2_failure_statuses_are_explicit():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = jnp.asarray(keplerian_to_cartesian(kep0, 1.0))
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+
+    for bad_dt in (jnp.nan, jnp.inf, -jnp.inf):
+        bad = propagate_j2(bad_dt, cart0)
+        assert bad.status == "invalid_dt"
+        assert not bool(bad.success)
+        assert int(bad.status_code) == STATUS_INVALID_DT
+        assert np.array_equal(np.asarray(bad.state), np.asarray(cart0))
+
+    nan_state = cart0.at[0].set(jnp.nan)
+    bad_state = propagate_j2(period, nan_state)
+    assert bad_state.status == "nonfinite"
+    assert not bool(bad_state.success)
+    assert int(bad_state.status_code) == STATUS_NONFINITE
+    assert jnp.isnan(bad_state.state[0])
+    assert jnp.array_equal(bad_state.state[1:], nan_state[1:])
+
+    # Singular zero-radius input is rejected rather than propagating NaN.
+    singular = propagate_j2(period, jnp.zeros(6))
+    assert singular.status == "nonfinite"
+    assert not bool(singular.success)
+    assert np.all(np.isfinite(np.asarray(singular.state)))
+
+
+def test_propagate_j2_max_steps_reports_failure():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = jnp.asarray(keplerian_to_cartesian(kep0, 1.0))
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+    result = propagate_j2(period, cart0, max_steps=1)
+    assert result.status == "max_steps"
+    assert not bool(result.success)
+    assert int(result.status_code) == STATUS_MAX_STEPS
+    assert int(result.n_steps) >= 1
+    assert np.array_equal(np.asarray(result.state), np.asarray(cart0))
+
+
+def test_propagate_j2_negative_dt_backward():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = jnp.asarray(keplerian_to_cartesian(kep0, 1.0))
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+    dt = 0.5 * period
+
+    forward = propagate_j2(dt, cart0)
+    back = propagate_j2(-dt, forward.state)
+    assert back.status == "ok"
+    back_state = np.asarray(back.state)
+    cart0_np = np.asarray(cart0)
+    rel = np.linalg.norm(back_state - cart0_np) / np.linalg.norm(cart0_np)
+    assert rel < 1e-6
+
+    neg_two_body = propagate_j2(-dt, cart0, j2=0.0)
+    assert neg_two_body.status == "ok"
+    lag = np.asarray(propagate_lagrange_cart(-dt, cart0))
+    rel_neg = np.linalg.norm(np.asarray(neg_two_body.state) - lag) / np.linalg.norm(lag)
+    assert rel_neg < 1e-6
+
+
+def test_propagate_j2_solver_selection_and_validation():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = jnp.asarray(keplerian_to_cartesian(kep0, 1.0))
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+    tsit5 = propagate_j2(period, cart0)
+    dopri8 = propagate_j2(period, cart0, solver="Dopri8")
+    assert tsit5.status == "ok"
+    assert dopri8.status == "ok"
+    got = np.asarray(tsit5.state)
+    ref = np.asarray(dopri8.state)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(got) < 1e-6
+
+    with pytest.raises(ValueError, match="Unknown solver"):
+        propagate_j2(period, cart0, solver="Bogus")
+    with pytest.raises(ValueError, match="max_steps"):
+        propagate_j2(period, cart0, max_steps=0)
+    with pytest.raises(ValueError, match="rtol and atol"):
+        propagate_j2(period, cart0, rtol=0.0)
+
+
+def test_propagate_j2_works_inside_jit_scan_and_cond():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = jnp.asarray(keplerian_to_cartesian(kep0, 1.0))
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+
+    @jax.jit
+    def single(dt, y):
+        return propagate_j2(dt, y)
+
+    result = single(0.5 * period, cart0)
+    assert result.status == "ok"
+    assert bool(result.success)
+    assert np.isfinite(np.asarray(result.state)).all()
+
+    @jax.jit
+    def scan_prop(dt, y):
+        def body(carry, _):
+            res = propagate_j2(dt, carry)
+            return res.state, (
+                res.success,
+                res.status_code,
+                res.n_steps,
+                res.n_rejected,
+            )
+
+        return jax.lax.scan(body, y, None, length=2)
+
+    final_state, (success, codes, steps, rejected) = scan_prop(
+        0.25 * period, cart0
+    )
+    assert np.all(np.asarray(success))
+    assert np.all(np.asarray(codes) == STATUS_OK)
+    assert np.all(np.asarray(steps) > 0)
+    assert np.all(np.asarray(rejected) >= 0)
+    ref = np.asarray(propagate_j2(0.5 * period, cart0).state)
+    rel = np.linalg.norm(np.asarray(final_state) - ref) / np.linalg.norm(ref)
+    assert rel < 1e-7
+
+    @jax.jit
+    def conditional(dt, y):
+        return jax.lax.cond(
+            dt > 0.0,
+            lambda z: propagate_j2(dt, z),
+            lambda z: propagate_j2(0.0, z),
+            y,
+        )
+
+    zero_result = conditional(0.0, cart0)
+    assert zero_result.status == "dt_zero"
+    assert bool(zero_result.success)
+    assert np.array_equal(np.asarray(zero_result.state), np.asarray(cart0))
 
 
 def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
