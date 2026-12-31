@@ -36,6 +36,39 @@ def oexx_mee_per_accel(mee_5: jax.Array) -> jax.Array:
     return jnp.array([a_dot_max, f_dot_max, g_dot_max, h_dot_max, k_dot_max])
 
 
+@jax.jit
+def est_dv_go(xc: jax.Array, xt: jax.Array) -> jax.Array:
+    """
+    Estimate delta-v to go between two modified equinoctial states.
+
+    Uses the maximum rates of change of the modified equinoctial elements per
+    unit acceleration at the current and target states, averaged over the two
+    proximity quotients.
+
+    Ported from ``miro.guidance.qlaw.est_dv_go`` (same author).
+
+    Parameters
+    ----------
+    xc : jax.Array
+        Current state in modified equinoctial elements ``[a, f, g, h, k, L]``
+        (canonical units; true longitude is ignored).
+    xt : jax.Array
+        Target state in modified equinoctial elements ``[a, f, g, h, k, L]``
+        (canonical units; true longitude is ignored).
+
+    Returns
+    -------
+    jax.Array
+        Estimated delta-v to go in canonical velocity units (LU/TU).
+    """
+    oexx_c = oexx_mee_per_accel(xc[:5])
+    oexx_t = oexx_mee_per_accel(xt[:5])
+    c_est = jnp.linalg.norm((xc[:5] - xt[:5]) / oexx_c, ord=2)
+    t_est = jnp.linalg.norm((xc[:5] - xt[:5]) / oexx_t, ord=2)
+
+    return 3 / 2 * (c_est + t_est) / 2
+
+
 @dataclass
 class QLawDef:
     """
