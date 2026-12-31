@@ -15,11 +15,10 @@ impulse is appended after the transfer time of flight.
 
 Notes
 -----
-The 2026-11-17 slides use ``wp=1`` and a legacy vis-viva two-impulse phasing
-maneuver (not Lambert) with a per-case length unit. This script defaults to
-``wp=1`` to match the slides' Q-law weighting, but uses the current ``ilf``
-canonical units and a multi-rev Lambert terminal, so exact numbers differ
-from the slide tables. The slide direct-phasing result used ``k=0.05``; invoke
+The 2026-11-17 slides use a legacy vis-viva two-impulse phasing
+maneuver (not Lambert) with a per-case length unit. Exact numbers differ
+from the slide tables due to small code changes.
+The slide direct-phasing result used ``k=0.05``; invoke
 ``--mode direct --phasing-k 0.05`` for that comparison (the CLI default is the
 plan's ``k=0.005``).
 """
@@ -28,6 +27,8 @@ import argparse
 from pathlib import Path
 
 import matplotlib
+
+from ilf.guidance.phasing import wrap_to_pi
 
 matplotlib.use("Agg")
 
@@ -46,6 +47,11 @@ from ilf.sim.rendezvous_sim import propagate_discrete_guidance_rendezvous
 
 KEP0_CHASER = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
 KEP0_TARGET = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
+TITLE_SELECT = {
+    "hybrid": "RIQ-Law + Lambert 2-Impulse",
+    "traditional": "IQ-Law + Lambert 2-Impulse",
+    "direct": "RIQ-Law Direct Phasing",
+}
 
 SLIDE_REFERENCE = {
     "hybrid": {
@@ -118,19 +124,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="CLF convergence tolerance. Default: 1e-6.",
     )
     parser.add_argument(
-        "--wp",
-        type=float,
-        default=1.0,
-        help=(
-            "Q-law periapsis penalty weight. Default: 1 (matches the "
-            "2026-11-17 slides; scripts/iqlaw.py uses 0)."
-        ),
-    )
-    parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("out"),
-        help="Directory for the table and PDF plots. Default: out/.",
+        default=Path("outputs"),
+        help="Directory for the table and PDF plots. Default: outputs/.",
     )
     args = parser.parse_args(argv)
     if args.mode in ("hybrid", "traditional") and args.n_rev < 1:
@@ -201,9 +198,7 @@ def _sample_target_states(
     for t_eval in np.asarray(times, dtype=float):
         r, v = propagate_lagrange_dim(float(t_eval), r_t0, v_t0, MU_EARTH)
         states.append(
-            np.concatenate(
-                [np.asarray(r, dtype=float), np.asarray(v, dtype=float)]
-            )
+            np.concatenate([np.asarray(r, dtype=float), np.asarray(v, dtype=float)])
         )
     return np.asarray(states)
 
@@ -280,7 +275,8 @@ def _plot_trajectory(
             elev=np.arcsin(normal_vec[2] / normal_norm) * 180.0 / np.pi,
             azim=np.arctan2(normal_vec[1], normal_vec[0]) * 180.0 / np.pi,
         )
-    ax.set_title(f"Rendezvous trajectory ({mode})")
+
+    ax.set_title(TITLE_SELECT.get(mode, "Rendezvous Simulation"))
     fig.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
@@ -321,8 +317,13 @@ def _plot_elements(
         )[None, :]
     target_carts = _sample_target_states(r_t0, v_t0, times)
 
-    chaser_mee = _to_mee_batch(chaser_carts)
-    target_mee = _to_mee_batch(target_carts)
+    chaser_mee = np.array(_to_mee_batch(chaser_carts))
+    target_mee = np.array(_to_mee_batch(target_carts))
+
+    # wrap true longitude for plotting
+    chaser_mee[:, 5] = wrap_to_pi(chaser_mee[:, 5])
+    target_mee[:, 5] = wrap_to_pi(target_mee[:, 5])
+
     time_h = times / 3600.0
 
     labels = [
@@ -331,7 +332,7 @@ def _plot_elements(
         ("g", 1.0),
         ("h", 1.0),
         ("k", 1.0),
-        ("L (rad, unwrapped)", 1.0),
+        (r"L $[-\pi, \pi]$ (rad)", 1.0),
     ]
 
     fig, axes = plt.subplots(2, 3, figsize=(11.0, 6.0), sharex=True)
@@ -340,9 +341,6 @@ def _plot_elements(
         ax = axes[j]
         ch_vals = chaser_mee[:, j] * scale
         tg_vals = target_mee[:, j] * scale
-        if j == 5:
-            ch_vals = np.unwrap(ch_vals)
-            tg_vals = np.unwrap(tg_vals)
         ax.plot(time_h, ch_vals, marker="o", markersize=3, label="Chaser")
         ax.plot(time_h, tg_vals, linestyle="--", label="Target")
         if j == 0 and phasing_k > 0.0 and n_iqlaw > 0:
@@ -355,7 +353,7 @@ def _plot_elements(
                 linestyle=":",
                 marker="x",
                 markersize=5,
-                label="Naasz target a",
+                label="Augmented Target",
             )
         ax.set_ylabel(label)
         ax.grid(True, alpha=0.3)
@@ -363,7 +361,8 @@ def _plot_elements(
             ax.legend(fontsize=8)
     for ax in axes[3:]:
         ax.set_xlabel("Time (h)")
-    fig.suptitle(f"Chaser and target MEE elements ({mode})")
+
+    fig.suptitle(TITLE_SELECT.get(mode, "Rendezvous Simulation"))
     fig.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
@@ -453,47 +452,45 @@ def _plot_phase(
         pos_ckpts = np.asarray(pos_ckpts, dtype=float)
         vel_ckpts = np.asarray(vel_ckpts, dtype=float)
         for i, t_eval in enumerate(t_imp_plot):
-            imp_states_ch.append(
-                np.concatenate([pos_ckpts[i], vel_ckpts[i]])
-            )
+            imp_states_ch.append(np.concatenate([pos_ckpts[i], vel_ckpts[i]]))
         imp_carts_ch = np.asarray(imp_states_ch)
         imp_carts_tg = _sample_target_states(r_t0, v_t0, t_imp_plot)
         imp_mee_ch = _to_mee_batch(imp_carts_ch)
         imp_mee_tg = _to_mee_batch(imp_carts_tg)
-        imp_phase = np.degrees(
-            _wrap_angle_np(imp_mee_ch[:, 5] - imp_mee_tg[:, 5])
-        )
+        imp_phase = np.degrees(_wrap_angle_np(imp_mee_ch[:, 5] - imp_mee_tg[:, 5]))
         imp_pos_ch = _sample_chaser_trajectory(sequence, t_imp_plot)
         imp_pos_tg = _sample_target_trajectory(r_t0, v_t0, t_imp_plot)
         imp_sep = np.linalg.norm(imp_pos_ch - imp_pos_tg, axis=1) / 1e3
         t_imp_h = t_imp_plot / 3600.0
         ax_phase.scatter(t_imp_h, imp_phase, color="red", s=14, zorder=5)
-        ax_sep.scatter(
-            t_imp_h, np.maximum(imp_sep, 1e-12), color="red", s=14, zorder=5
-        )
+        ax_sep.scatter(t_imp_h, np.maximum(imp_sep, 1e-12), color="red", s=14, zorder=5)
 
     if has_phasing_panel:
         ax_aug = axes[2]
         t_iqlaw_imp = np.asarray(sequence.impulse_times, dtype=float)[:n_iqlaw]
         step_start = np.concatenate([[0.0], t_iqlaw_imp[:-1]])
         aug_offset_km = (
-            np.asarray(diagnostics.augmented_target_sma)
-            - np.asarray(diagnostics.actual_target_sma)
-        ) * LU / 1e3
+            (
+                np.asarray(diagnostics.augmented_target_sma)
+                - np.asarray(diagnostics.actual_target_sma)
+            )
+            * LU
+            / 1e3
+        )
         ax_aug.plot(
             step_start / 3600.0,
             aug_offset_km,
             marker="o",
             markersize=4,
-            label=r"$a_{\mathrm{aug}} - a_t$",
+            label=r"$a_t^* - a_t$",
         )
         ax_aug.axhline(0.0, color="gray", linewidth=0.8, linestyle=":")
-        ax_aug.set_ylabel("Naasz SMA offset (km)")
+        ax_aug.set_ylabel("Augmented SMA offset (km)")
         ax_aug.set_xlabel("Time (h)")
         ax_aug.grid(True, alpha=0.3)
         ax_aug.legend(fontsize=8)
 
-    fig.suptitle(f"Rendezvous phase and separation ({mode})")
+    fig.suptitle(TITLE_SELECT.get(mode, "Rendezvous Simulation"))
     fig.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
@@ -512,7 +509,7 @@ def main(argv: list[str] | None = None) -> None:
         params={
             "woe": np.ones(5),
             "kp": 100.0,
-            "wp": args.wp,
+            "wp": 1.0,
             "rp_min": 6878e3,
             "deadband": np.zeros(5),
         },
@@ -521,15 +518,13 @@ def main(argv: list[str] | None = None) -> None:
 
     phasing_k = args.phasing_k if args.mode in ("hybrid", "direct") else 0.0
 
-    sequence_iqlaw, clf_iqlaw, diagnostics = (
-        propagate_discrete_guidance_rendezvous(
-            guidance,
-            initial_state=mee0,
-            target_state=meet,
-            conv_tol=args.conv_tol,
-            max_steps=args.max_steps,
-            phasing_k=phasing_k,
-        )
+    sequence_iqlaw, clf_iqlaw, diagnostics = propagate_discrete_guidance_rendezvous(
+        guidance,
+        initial_state=mee0,
+        target_state=meet,
+        conv_tol=args.conv_tol,
+        max_steps=args.max_steps,
+        phasing_k=phasing_k,
     )
     n_iqlaw = len(sequence_iqlaw)
 
@@ -553,9 +548,7 @@ def main(argv: list[str] | None = None) -> None:
 
         target_period = 2.0 * np.pi * np.sqrt(meet[0] ** 3 / MU_EARTH)
         tof = args.n_rev * target_period
-        revs_candidates = tuple(
-            sorted({max(args.n_rev - 1, 0), args.n_rev})
-        )
+        revs_candidates = tuple(sorted({max(args.n_rev - 1, 0), args.n_rev}))
         lambert_plan = plan_lambert_rendezvous(
             r_chaser_last,
             v_chaser_last,
@@ -594,16 +587,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     r_target_final = np.asarray(r_target_final, dtype=float)
     v_target_final = np.asarray(v_target_final, dtype=float)
-    final_separation_m = float(
-        np.linalg.norm(r_final - r_target_final)
-    )
-    final_velocity_error = float(
-        np.linalg.norm(v_final - v_target_final)
-    )
+    final_separation_m = float(np.linalg.norm(r_final - r_target_final))
+    final_velocity_error = float(np.linalg.norm(v_final - v_target_final))
     chaser_mee_final = np.asarray(
-        cartesian_to_mee(
-            jnp.asarray(np.concatenate([r_final, v_final])), MU_EARTH
-        ),
+        cartesian_to_mee(jnp.asarray(np.concatenate([r_final, v_final])), MU_EARTH),
         dtype=float,
     )
     target_mee_final = np.asarray(
@@ -650,7 +637,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Mode: {args.mode}")
     print(
         "Parameters: "
-        f"gamma={args.gamma}, wp={args.wp}, phasing_k={phasing_k}, "
+        f"gamma={args.gamma}, phasing_k={phasing_k}, "
         f"n_rev={args.n_rev}, max_steps={args.max_steps}, "
         f"conv_tol={args.conv_tol}"
     )

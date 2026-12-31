@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+from tqdm import trange
 
 from ilf.converters import keplerian_to_cartesian
 from ilf.guidance import ICCM
@@ -207,25 +208,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=200.0,
         help="Discrete guidance damping multiplier (default: 200.0).",
     )
-    parser.add_argument(
-        "--checkpoint-every",
-        type=int,
-        default=1,
-        help="Print progress every N cases (default: 1).",
-    )
-    args = parser.parse_args(argv)
-    if args.n_runs < 0:
-        parser.error("--n-runs must be non-negative")
-    if args.max_steps < 1:
-        parser.error("--max-steps must be at least 1")
-    if args.checkpoint_every < 1:
-        parser.error("--checkpoint-every must be at least 1")
-    return args
+    return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the Monte Carlo simulation and write rows incrementally to CSV."""
     args = parse_args(argv)
+
+    output_path: Path = args.output
 
     rng = np.random.default_rng(args.seed)
     guidance = ICCM(
@@ -233,7 +223,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         gamma=args.gamma,
     )
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
     num_errors = 0
     num_converged = 0
@@ -245,13 +235,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         flush=True,
     )
 
-    with args.output.open("w", newline="", encoding="utf-8") as f:
+    with output_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(CSV_COLUMNS)
         f.flush()
 
-        for i in range(args.n_runs):
-            case_start = time.perf_counter()
+        for i in trange(args.n_runs, desc="Monte Carlo", unit="case"):
             kep_ch, kep_tg = generate_random_states(rng)
             metrics = None
             try:
@@ -275,27 +264,6 @@ def main(argv: Sequence[str] | None = None) -> None:
 
             writer.writerow(build_row(kep_ch, kep_tg, metrics))
             f.flush()
-
-            if (i + 1) % args.checkpoint_every == 0 or i + 1 == args.n_runs:
-                case_dt = time.perf_counter() - case_start
-                elapsed = time.perf_counter() - start
-                if metrics is None:
-                    print(
-                        f"[{i + 1:5d}/{args.n_runs}] t={elapsed:7.1f}s "
-                        f"dt={case_dt:6.3f}s status=error",
-                        flush=True,
-                    )
-                else:
-                    total_dv, _, num_steps, initial_clf, converged, final_clf = (
-                        metrics
-                    )
-                    print(
-                        f"[{i + 1:5d}/{args.n_runs}] t={elapsed:7.1f}s "
-                        f"dt={case_dt:6.3f}s dv={total_dv:8.2f} m/s "
-                        f"steps={num_steps:2d} clf0={initial_clf:.3e} "
-                        f"clf_f={final_clf:.3e} converged={int(converged)}",
-                        flush=True,
-                    )
 
     elapsed = time.perf_counter() - start
     print(

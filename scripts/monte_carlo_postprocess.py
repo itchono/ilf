@@ -205,20 +205,20 @@ def make_plots(
     plt.style.use("ilf.plotstyle")
 
     results_path = out_dir / "mc_results.pdf"
-    fig, ax = plt.subplots()
-    ax.scatter(v0, dv, c=v0, cmap="viridis", alpha=0.7)
-    ax.set_xlabel("Initial CLF Value")
-    ax.set_ylabel("Total Delta-V (m/s)")
-    ax.set_title("Monte Carlo")
+    fig, ax = plt.subplots(figsize=(3.5, 2.5))
+    ax.hexbin(v0, dv, gridsize=50, cmap="Blues", bins="log", mincnt=1)
+    ax.set_xlabel("Initial Nondimensional CLF Value")
+    ax.set_ylabel(r"Total $\Delta v$ (m/s)")
+    fig.colorbar(ax.collections[0], ax=ax, label="Counts")
     fig.savefig(results_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
     est_path = out_dir / "mc_est.pdf"
-    fig, ax = plt.subplots()
-    ax.scatter(dv, dv_est, c=v0, cmap="viridis", alpha=0.7)
-    ax.set_xlabel("Total Delta-V (m/s)")
-    ax.set_ylabel("Q-law Estimated Delta-V (m/s)")
-    ax.set_title("Monte Carlo")
+    fig, ax = plt.subplots(figsize=(3.5, 2.5))
+    ax.hexbin(dv_est, dv, gridsize=50, cmap="Blues", bins="log", mincnt=1)
+    ax.set_xlabel(r"Actual $\Delta v$ (m/s)")
+    ax.set_ylabel(r"Q-law Estimated $\Delta v$ (m/s)")
+    fig.colorbar(ax.collections[0], ax=ax, label="Counts")
     fig.savefig(est_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
@@ -252,7 +252,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     print(f"N valid runs: {len(valid)}")
     if ratio.size > 0:
         print(f"Mean ratio of estimated to actual delta-v: {np.mean(ratio):.3f}")
-        print(f"Geometric standard deviation (GSD): {np.exp(np.std(np.log(ratio))):.3f}")
+        print(
+            f"Geometric standard deviation (GSD): {np.exp(np.std(np.log(ratio))):.3f}"
+        )
         print(f"Median ratio of estimated to actual delta-v: {np.median(ratio):.3f}")
     else:
         print("Mean ratio of estimated to actual delta-v: n/a")
@@ -277,9 +279,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"{np.mean(conv_valid):.4f} ({int(np.sum(conv_valid))}/{len(valid)})"
         )
     else:
-        print(
-            "Convergence rate: n/a (legacy CSV has no converged/final_clf column)"
-        )
+        print("Convergence rate: n/a (legacy CSV has no converged/final_clf column)")
 
     out_dir = input_path.parent
     results_path, est_path = make_plots(valid, columns, dv_est, out_dir)

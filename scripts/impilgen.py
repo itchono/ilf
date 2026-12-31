@@ -13,7 +13,7 @@ impilgen = ImpIlgen(
     params={
         "W": W,
         "kp": 100,
-        "wp": 0,
+        "wp": 1.0,
         "rp_min": 6878e3,
     },
     gamma=50.0,
@@ -25,11 +25,9 @@ impulses, clf_values = propagate_discrete_guidance(
     target_state=kept,
     guidance=impilgen,
     conv_tol=1e-6,
-    max_steps=50,
+    max_steps=10,
 )
 print(f"Final Lyapunov function value: {clf_values[-1]:.6e}")
-
-breakpoint()
 
 t = np.linspace(0, impulses.impulse_times[-1], 500)
 

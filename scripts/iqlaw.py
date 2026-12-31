@@ -16,7 +16,7 @@ iqlaw = IQLaw(
     params={
         "woe": np.array([1.0, 1.0, 1.0, 1.0, 1.0]),
         "kp": 100,
-        "wp": 0,
+        "wp": 1,
         "rp_min": 6878e3,
         "deadband": np.array([0.0, 0.0, 0.0, 0.0, 0.0]),
     },

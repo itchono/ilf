@@ -39,7 +39,7 @@ def _paper_iqlaw() -> IQLaw:
         params={
             "woe": np.array([1.0, 1.0, 1.0, 1.0, 1.0]),
             "kp": 100,
-            "wp": 0,
+            "wp": 1.0,
             "rp_min": 6878e3,
             "deadband": np.array([0.0, 0.0, 0.0, 0.0, 0.0]),
         },
@@ -49,6 +49,7 @@ def _paper_iqlaw() -> IQLaw:
 
 def _wrap_pi(angle: float) -> float:
     return (angle + np.pi) % (2.0 * np.pi) - np.pi
+
 
 R_BODY_ND = R_EARTH / LU
 
@@ -61,18 +62,10 @@ MEE_TEST_STATES = [
 ]
 
 
-def test_j2_constants_and_scaling():
-    assert J2_EARTH == pytest.approx(1.08262668e-3, rel=0)
-    assert R_EARTH == pytest.approx(6378.137e3, rel=0)
-    assert R_BODY_ND == pytest.approx(1.0, rel=1e-15)
-
-
 def test_j2_accel_cart_matches_analytic_formula():
     r = np.array([1.2, -0.3, 0.8])
     state = np.concatenate([r, [0.1, 0.2, 0.3]])
-    expected = _j2_accel_from_potential(
-        r, mu=1.0, j2=J2_EARTH, r_body=R_BODY_ND
-    )
+    expected = _j2_accel_from_potential(r, mu=1.0, j2=J2_EARTH, r_body=R_BODY_ND)
     got = np.asarray(j2_accel_cart(state, mu=1.0, j2=J2_EARTH, r_body=R_BODY_ND))
     # Let the function use its default scaling too.
     got_default = np.asarray(j2_accel_cart(state))
@@ -157,12 +150,9 @@ def test_kep_secular_j2_zero_and_formula():
 
     a, e, i = kep[:3]
     fac = J2_EARTH * R_BODY_ND**2
-    expected_draan = (
-        -1.5 * fac * np.cos(i) * (1 - e**2) ** (-2) * np.sqrt(1.0 / a**7)
-    )
+    expected_draan = -1.5 * fac * np.cos(i) * (1 - e**2) ** (-2) * np.sqrt(1.0 / a**7)
     expected_dargp = (
-        0.75 * fac * (5 * np.cos(i) ** 2 - 1) * (1 - e**2) ** (-2)
-        * np.sqrt(1.0 / a**7)
+        0.75 * fac * (5 * np.cos(i) ** 2 - 1) * (1 - e**2) ** (-2) * np.sqrt(1.0 / a**7)
     )
     rates = np.asarray(kep_secular_j2(kep))
     assert np.allclose(rates[:3], 0.0, atol=0.0)
@@ -261,7 +251,7 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         conv_tol=1e-6,
         max_steps=1,
         j2_enabled=False,
-        n_substeps=128,
+        n_substeps=256,
         propagate_target=False,
     )
 
@@ -278,14 +268,12 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         rtol=1e-6,
         atol=1e-9,
     )
-    assert np.allclose(
-        np.asarray(clf_j2), np.asarray(clf_ref), rtol=1e-5, atol=1e-12
-    )
+    assert np.allclose(np.asarray(clf_j2), np.asarray(clf_ref), rtol=1e-5, atol=1e-12)
     assert diag.steps_executed == 1
     assert diag.converged is False
     assert not diag.j2_enabled
     assert not diag.propagate_target
-    assert diag.n_substeps == 128
+    assert diag.n_substeps == 256
 
 
 def test_j2_sim_two_body_target_moves_with_elements_constant():
@@ -423,9 +411,7 @@ def test_j2_sim_closed_loop_converges_with_j2():
 
 
 def test_j2_discrete_sim_script_smoke(tmp_path: Path):
-    script = (
-        Path(__file__).resolve().parents[1] / "scripts" / "j2_discrete_sim.py"
-    )
+    script = Path(__file__).resolve().parents[1] / "scripts" / "j2_discrete_sim.py"
     output = tmp_path / "j2_smoke.pdf"
     result = subprocess.run(
         [

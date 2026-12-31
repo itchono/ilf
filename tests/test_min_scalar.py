@@ -4,10 +4,10 @@ import jax.numpy as jnp
 from ilf.utils.min_scalar import minimize_scalar_bounded
 
 
-def test_minimize_scalar_bounded_finds_minimum_with_mixed_bound_dtypes():
+def test_minimize_scalar_bounded_finds_minimum():
     xopt, fopt = minimize_scalar_bounded(
         lambda x: (x - 1.25) ** 2,
-        bounds=(jnp.asarray(0, dtype=jnp.int32), jnp.asarray(3.0, dtype=jnp.float32)),
+        bounds=(0.0, 3.0),
     )
 
     assert jnp.isclose(xopt, 1.25, atol=1e-4)

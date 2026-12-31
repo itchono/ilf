@@ -59,6 +59,20 @@ class ImpulseSequence:
         return jnp.linalg.norm(self.impulse_vals, axis=1)
 
     @property
+    def total_dv(self) -> jax.Array:
+        """
+        Total delta-v of the impulse sequence.
+        """
+        return jnp.sum(self.impulse_dvs)
+
+    @property
+    def total_tof(self) -> jax.Array:
+        """
+        Total time of flight of the impulse sequence.
+        """
+        return self.impulse_times[-1] if len(self.impulse_times) > 0 else 0.0
+
+    @property
     def wait_times(self) -> jax.Array:
         """
         Wait times between impulses.

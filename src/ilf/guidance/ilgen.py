@@ -33,7 +33,6 @@ class IlgenDef:
         W = self.params["W"]
         delta = (state - target)[:5]
 
-        # jax.debug.breakpoint()
         V = 0.5 * delta.T @ W @ delta
 
         # evaluate periapsis penalty

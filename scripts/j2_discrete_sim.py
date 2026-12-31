@@ -57,12 +57,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Discrete guidance LM parameter gamma. Default: 100.",
     )
     parser.add_argument(
-        "--wp",
-        type=float,
-        default=0.0,
-        help="IQLaw periapsis penalty weight (matches scripts/iqlaw.py). Default: 0.",
-    )
-    parser.add_argument(
         "--max-steps",
         type=int,
         default=50,
@@ -111,7 +105,7 @@ def build_guidance(
             params={
                 "woe": np.ones(5),
                 "kp": 100,
-                "wp": args.wp,
+                "wp": 1.0,
                 "rp_min": 6878e3,
                 "deadband": np.zeros(5),
             },
@@ -124,7 +118,7 @@ def build_guidance(
             params={
                 "k": 10,
                 "kp": 100,
-                "wp": 1,
+                "wp": 1.0,
                 "rp_min": 6878e3,
             },
             gamma=args.gamma,
@@ -178,9 +172,7 @@ def run_case(
 
     ch_cart = np.asarray(mee_to_cartesian(ch_final, 1.0))
     tg_cart = np.asarray(mee_to_cartesian(tg_final, 1.0))
-    final_separation_km = float(
-        np.linalg.norm(ch_cart[:3] - tg_cart[:3]) * LU / 1e3
-    )
+    final_separation_km = float(np.linalg.norm(ch_cart[:3] - tg_cart[:3]) * LU / 1e3)
 
     return {
         "j2_enabled": j2_enabled,
@@ -423,9 +415,7 @@ def plot_results(
         axes_flat[idx].set_xlabel("Time (h)")
 
     target_note = "moving target" if on_diag.propagate_target else "fixed target"
-    fig.suptitle(
-        f"{law.upper()} with two-body+J2 RK4 propagation ({target_note})"
-    )
+    fig.suptitle(f"{law.upper()} with two-body+J2 RK4 propagation ({target_note})")
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=300, bbox_inches="tight")
     plt.close(fig)
