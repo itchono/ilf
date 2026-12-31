@@ -6,8 +6,6 @@ target-SMA phasing augmentation at each step. The original static-target
 simulator is left untouched.
 """
 
-from dataclasses import dataclass
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -25,72 +23,31 @@ from ..states import (
     to_cartesian,
     to_mee,
 )
+from ..trajectory import DiscreteResult, Trajectory
 
 
-@dataclass
-class RendezvousDiagnostics:
-    """
-    Per-impulse diagnostics from the moving-target rendezvous simulator.
+def _trajectory_times(total_tof: float, trajectory_samples: int) -> np.ndarray:
+    """Return sample epochs covering ``[0, total_tof]``."""
+    if total_tof > 0.0:
+        if trajectory_samples < 2:
+            raise ValueError("trajectory_samples must be >= 2 for positive ToF.")
+        return np.linspace(0.0, total_tof, int(trajectory_samples))
+    return np.array([0.0], dtype=float)
 
-    Times are dimensional seconds and separations are dimensional metres; MEE
-    states and semi-major axes are nondimensional canonical quantities.
 
-    Attributes
-    ----------
-    impulse_times : np.ndarray
-        Cumulative impulse epochs in seconds, shape ``(n,)``.
-    phase_diff_before : np.ndarray
-        Wrapped chaser-minus-target true longitude at the start of each step,
-        shape ``(n,)`` (rad). This is the phase error seen by Naasz phasing.
-    phase_diff_at_impulse : np.ndarray
-        Wrapped phase difference at each impulse epoch (after the wait, before
-        the impulse), shape ``(n,)`` (rad).
-    augmented_target_sma : np.ndarray
-        Target semi-major axis used for each step's guidance, shape ``(n,)``
-        (canonical LU). Equals the actual target SMA when phasing is off.
-    actual_target_sma : np.ndarray
-        Actual target semi-major axis at the start of each step, shape ``(n,)``
-        (canonical LU).
-    separation_at_impulse : np.ndarray
-        Chaser-target position separation at each impulse epoch (before the
-        impulse), shape ``(n,)`` (m).
-    chaser_mee_at_impulse : np.ndarray
-        Pre-impulse chaser MEE at each impulse epoch, shape ``(n, 6)``
-        (canonical units).
-    target_mee_at_impulse : np.ndarray
-        Target MEE at each impulse epoch, shape ``(n, 6)`` (canonical units).
-    augmented_target_mee_before : np.ndarray
-        Target MEE passed to guidance at the start of each step, shape
-        ``(n, 6)`` (canonical units).
-    clf_before : np.ndarray
-        CLF at the start of each executed step against the step target, shape
-        ``(n,)``.
-    clf_after : np.ndarray
-        CLF after each executed impulse against the step target, shape
-        ``(n,)``.
-    final_clf : float
-        CLF at the final epoch against the freshly evaluated target (augmented
-        if phasing is active).
-    converged : bool
-        Whether ``final_clf <= conv_tol``.
-    steps_executed : int
-        Number of executed impulses ``n``.
-    """
-
-    impulse_times: np.ndarray
-    phase_diff_before: np.ndarray
-    phase_diff_at_impulse: np.ndarray
-    augmented_target_sma: np.ndarray
-    actual_target_sma: np.ndarray
-    separation_at_impulse: np.ndarray
-    chaser_mee_at_impulse: np.ndarray
-    target_mee_at_impulse: np.ndarray
-    augmented_target_mee_before: np.ndarray
-    clf_before: np.ndarray
-    clf_after: np.ndarray
-    final_clf: float
-    converged: bool
-    steps_executed: int
+def _target_trajectory(
+    target_cart: jax.Array, times: np.ndarray, mu: float
+) -> Trajectory:
+    """Propagate an initial Cartesian target state over ``times``."""
+    cart = np.asarray(target_cart, dtype=float)
+    target_sequence = ImpulseSequence(
+        r0=jnp.asarray(cart[:3]),
+        v0=jnp.asarray(cart[3:]),
+        impulse_times=jnp.zeros((0,)),
+        impulse_vals=jnp.zeros((0, 3)),
+        mu=float(mu),
+    )
+    return target_sequence.to_trajectory(times=times)
 
 
 def propagate_discrete_guidance_rendezvous(
@@ -100,7 +57,8 @@ def propagate_discrete_guidance_rendezvous(
     conv_tol: float,
     max_steps: int = 50,
     phasing_k: float = 0.0,
-) -> tuple[ImpulseSequence, jax.Array, RendezvousDiagnostics]:
+    trajectory_samples: int = 500,
+) -> DiscreteResult:
     """
     Propagate a discrete guidance law against a moving target.
 
@@ -137,18 +95,19 @@ def propagate_discrete_guidance_rendezvous(
         Maximum number of impulses (static for JIT). Default is 50.
     phasing_k : float, optional
         Naasz phasing gain; ``0.0`` disables phasing. Default is 0.0.
+    trajectory_samples : int, optional
+        Number of chaser and target trajectory samples over the time span.
+        Default is 500.
 
     Returns
     -------
-    ImpulseSequence
-        Trimmed impulse sequence in dimensional units.
-    jax.Array
-        CLF values of length ``len(sequence) + 1``: the initial CLF against
-        the actual initial target (matching the legacy table convention),
-        followed by the post-impulse CLF for each executed step against that
-        step's target.
-    RendezvousDiagnostics
-        Per-impulse phasing, separation, element, and CLF diagnostics.
+    DiscreteResult
+        Result with the trimmed dimensional ``sequence``, Cartesian SI chaser
+        ``trajectory`` and ``target_trajectory``, ``clf_values`` of length
+        ``len(sequence) + 1`` (the initial CLF against the actual initial
+        target followed by the post-impulse CLF for each executed step), and
+        ``extras``/``metadata`` holding the per-step diagnostics in SI/radian
+        units plus convergence information.
     """
     (
         r0,
@@ -184,28 +143,8 @@ def propagate_discrete_guidance_rendezvous(
     impulse_times = np.cumsum(wait_times_np) * float(nd.TU)
     impulse_vals = np.asarray(delta_vs_nd)[:n] * float(nd.LU / nd.TU)
     clf_after_np = np.asarray(clf_after)[:n]
-    clf_values = jnp.concatenate(
-        [
-            jnp.asarray([np.asarray(initial_clf_actual)]),
-            jnp.asarray(clf_after_np),
-        ]
-    )
-
-    diagnostics = RendezvousDiagnostics(
-        impulse_times=np.asarray(impulse_times),
-        phase_diff_before=np.asarray(phase_before)[:n],
-        phase_diff_at_impulse=np.asarray(phase_imp)[:n],
-        augmented_target_sma=np.asarray(aug_sma)[:n],
-        actual_target_sma=np.asarray(actual_sma)[:n],
-        separation_at_impulse=np.asarray(sep_nd)[:n] * float(nd.LU),
-        chaser_mee_at_impulse=np.asarray(ch_mee_imp)[:n],
-        target_mee_at_impulse=np.asarray(tg_mee_imp)[:n],
-        augmented_target_mee_before=np.asarray(aug_mee_before)[:n],
-        clf_before=np.asarray(clf_before)[:n],
-        clf_after=clf_after_np,
-        final_clf=float(final_clf),
-        converged=bool(float(final_clf) <= conv_tol),
-        steps_executed=n,
+    clf_values = np.concatenate(
+        [np.atleast_1d(np.asarray(initial_clf_actual)), clf_after_np]
     )
 
     sequence = ImpulseSequence(
@@ -215,7 +154,58 @@ def propagate_discrete_guidance_rendezvous(
         impulse_vals=jnp.asarray(impulse_vals),
         mu=nd.MU_EARTH,
     )
-    return sequence, clf_values, diagnostics
+
+    total_tof = float(impulse_times[-1]) if n > 0 else 0.0
+    times = _trajectory_times(total_tof, trajectory_samples)
+    trajectory = sequence.to_trajectory(times=times)
+    target_cart = to_cartesian(
+        target_state, guidance.state_type, mu=float(nd.MU_EARTH)
+    )
+    target_trajectory = _target_trajectory(target_cart, times, float(nd.MU_EARTH))
+
+    ch_mee_np = np.array(np.asarray(ch_mee_imp)[:n], dtype=float, copy=True)
+    tg_mee_np = np.array(np.asarray(tg_mee_imp)[:n], dtype=float, copy=True)
+    aug_mee_np = np.array(np.asarray(aug_mee_before)[:n], dtype=float, copy=True)
+    ch_mee_np[:, 0] *= float(nd.LU)
+    tg_mee_np[:, 0] *= float(nd.LU)
+    aug_mee_np[:, 0] *= float(nd.LU)
+
+    final_clf_value = float(final_clf)
+    converged = bool(final_clf_value <= conv_tol)
+    extras = {
+        "impulse_times": np.asarray(impulse_times, dtype=float),
+        "phase_diff_before": np.asarray(phase_before)[:n],
+        "phase_diff_at_impulse": np.asarray(phase_imp)[:n],
+        "augmented_target_sma": np.asarray(aug_sma)[:n] * float(nd.LU),
+        "actual_target_sma": np.asarray(actual_sma)[:n] * float(nd.LU),
+        "separation_at_impulse": np.asarray(sep_nd)[:n] * float(nd.LU),
+        "chaser_mee_at_impulse": ch_mee_np,
+        "target_mee_at_impulse": tg_mee_np,
+        "augmented_target_mee_before": aug_mee_np,
+        "clf_before": np.asarray(clf_before)[:n],
+        "clf_after": clf_after_np,
+        "final_clf": final_clf_value,
+        "converged": converged,
+        "steps_executed": n,
+    }
+    metadata = {
+        "phasing_k": float(phasing_k),
+        "conv_tol": float(conv_tol),
+        "max_steps": int(max_steps),
+        "final_clf": final_clf_value,
+        "converged": converged,
+        "steps_executed": n,
+        "state_type": guidance.state_type,
+        "mu": float(nd.MU_EARTH),
+    }
+    return DiscreteResult(
+        sequence=sequence,
+        trajectory=trajectory,
+        target_trajectory=target_trajectory,
+        clf_values=clf_values,
+        extras=extras,
+        metadata=metadata,
+    )
 
 
 @jax.jit(static_argnames=("conv_tol", "max_steps"))
