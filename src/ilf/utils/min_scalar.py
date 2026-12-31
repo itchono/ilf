@@ -4,14 +4,17 @@ import jax
 import jax.numpy as jnp
 
 
+@jax.jit(static_argnames=("func", "xatol", "maxiter"))
 def minimize_scalar_bounded(
     func: Callable[[jax.Array], float | jax.Array],
-    bounds: tuple[float | jax.Array, float | jax.Array],
+    bounds: tuple[float, float],
     xatol: float = 1e-5,
     maxiter: int = 500,
 ) -> tuple[jax.Array, jax.Array]:
     """
-    Minimize a scalar function over a bounded interval using Brent's method.
+    Minimize a scalar function over a bounded interval.
+
+    Modified from scipy.optimize.minimize_scalar(method='bounded') to work with JAX.
 
     Parameters
     ----------
@@ -29,12 +32,9 @@ def minimize_scalar_bounded(
     xopt, fopt : jax.Array
         The minimizing point and the objective value at that point.
     """
-    bounds_dtype = jnp.result_type(bounds[0], bounds[1], jnp.float32)
-    a = jnp.asarray(bounds[0], dtype=bounds_dtype)
-    b = jnp.asarray(bounds[1], dtype=bounds_dtype)
-    sqrt_eps = jnp.sqrt(jnp.asarray(2.2e-16, dtype=bounds_dtype))
+    a, b = bounds
+    sqrt_eps = jnp.sqrt(2.2e-16)
     golden_mean = 0.5 * (3.0 - jnp.sqrt(5.0))
-    xatol = jnp.asarray(xatol, dtype=bounds_dtype)
 
     xf = a + golden_mean * (b - a)
     fx = func(xf)
@@ -51,9 +51,7 @@ def minimize_scalar_bounded(
         a, b, xf, _, _, _, _, _, _, _, num = state
         xm = 0.5 * (a + b)
         _, tol2 = tolerance(xf)
-        return jnp.logical_and(
-            num < maxiter, jnp.abs(xf - xm) > tol2 - 0.5 * (b - a)
-        )
+        return jnp.logical_and(num < maxiter, jnp.abs(xf - xm) > tol2 - 0.5 * (b - a))
 
     def body(state):
         a, b, xf, fx, fulc, ffulc, nfc, fnfc, rat, e, num = state
@@ -119,9 +117,7 @@ def minimize_scalar_bounded(
                 fu <= ffulc, jnp.logical_or(fulc == xf, fulc == nfc)
             )
             fulc_next = jnp.where(move_nfc, nfc, jnp.where(move_fulc, x, fulc))
-            ffulc_next = jnp.where(
-                move_nfc, fnfc, jnp.where(move_fulc, fu, ffulc)
-            )
+            ffulc_next = jnp.where(move_nfc, fnfc, jnp.where(move_fulc, fu, ffulc))
             nfc_next = jnp.where(move_nfc, x, nfc)
             fnfc_next = jnp.where(move_nfc, fu, fnfc)
             return (

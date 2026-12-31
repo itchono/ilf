@@ -22,14 +22,12 @@ iccm = ICCM(
     gamma=100.0,
 )
 
-
-impulses, clf_values = propagate_discrete_guidance(
-    initial_state=cart0,
-    target_state=cartt,
-    guidance=iccm,
-    conv_tol=1e-6,
-    max_steps=50,
-)
-print(f"Final Lyapunov function value: {clf_values[-1]:.6e}")
-
-breakpoint()
+for i in range(50):
+    impulses, clf_values = propagate_discrete_guidance(
+        initial_state=cart0,
+        target_state=cartt,
+        guidance=iccm,
+        conv_tol=1e-6,
+        max_steps=10,
+    )
+    print(f"Final Lyapunov function value: {clf_values[-1]:.6e}")

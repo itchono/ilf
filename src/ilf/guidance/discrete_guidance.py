@@ -2,7 +2,6 @@ from dataclasses import dataclass, field
 
 import jax
 import jax.numpy as jnp
-from jax.tree_util import register_dataclass
 from matplotlib import pyplot as plt
 
 from ..converters import (
@@ -69,10 +68,10 @@ class DiscreteGuidance(ContinuousGuidance):
                 sma = sma_from_state(state[:3], state[3:6])
                 period = 2 * jnp.pi * jnp.sqrt(sma**3)
 
-                bounds = (0, period)
+                bounds = (0.0, period)
 
             case "kep" | "mee":
-                bounds = (0, 2 * jnp.pi)
+                bounds = (0.0, 2 * jnp.pi)
 
         scan_points = jnp.linspace(bounds[0], bounds[1], num_points)
         effectivity_values = jnp.array(
@@ -97,7 +96,7 @@ class DiscreteGuidance(ContinuousGuidance):
         Keplerian: true anomaly from now
         MEE: true longitude from now
         """
-        # we want to make it as NEGATIVE as possible!
+        # we want to make it as NEGATIVE as possible (effectivity is always negative)
         objective = lambda var: self.effectivity_scan_func(state, target, var)
 
         match self.state_type:
@@ -105,12 +104,12 @@ class DiscreteGuidance(ContinuousGuidance):
                 sma = sma_from_state(state[:3], state[3:6])
                 period = 2 * jnp.pi * jnp.sqrt(sma**3)
 
-                bounds = (0, period)
+                bounds = (0.0, period)
 
             case "kep" | "mee":
-                bounds = (0, 2 * jnp.pi)
+                bounds = (0.0, 2 * jnp.pi)
 
-        xopt, _ = minimize_scalar_bounded(objective, bounds=bounds)
+        xopt, _ = minimize_scalar_bounded(objective, bounds)
         return xopt
 
     def calculate_impulse(self, state: jax.Array, target: jax.Array) -> jax.Array:
@@ -181,10 +180,3 @@ class DiscreteGuidance(ContinuousGuidance):
 
                 # modulo the wait time if it's negative
                 return (t_after_wait - t_now) % period
-
-
-register_dataclass(
-    DiscreteGuidance,
-    data_fields=["params", "gamma"],
-    meta_fields=["_is_dimensional"],
-)

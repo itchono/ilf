@@ -2,8 +2,9 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
+from jax.tree_util import register_dataclass
 
-import ilf.nondim as nd
+from ilf.nondim import LU
 
 from ..orbit import eccentricity_vec
 from .continuous_guidance import ContinuousGuidance
@@ -28,10 +29,8 @@ class CCM(ContinuousGuidance):
     def state_type(self) -> str:
         return "cartesian"
 
-    def __post_init__(self):
-        # nondimensionalize parameters
-        self.params["rp_min"] /= nd.LU
-        self._is_dimensional = False
+    def nondimensionalize_params(self):
+        self.params["rp_min"] /= LU
 
     def ccm_base_clf(self, state: jax.Array, target: jax.Array) -> float:
         r_c = state[:3]
@@ -89,3 +88,8 @@ class ICCM(CCM, DiscreteGuidance):
     rp_min: float
 
     """
+
+
+register_dataclass(
+    ICCM, data_fields=["params", "gamma"], meta_fields=["_is_dimensional"]
+)

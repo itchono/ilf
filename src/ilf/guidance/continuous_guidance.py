@@ -4,7 +4,6 @@ from typing import Literal
 
 import jax
 import jax.numpy as jnp
-from jax.tree_util import register_dataclass
 
 from ..converters import rot_lvlh_inertial
 from ..gve import gve_kep, gve_mee
@@ -26,6 +25,15 @@ class ContinuousGuidance(ABC):
 
     params: dict[str, float]
     _is_dimensional: bool = True
+
+    def __post_init__(self):
+        """
+        Post-initialization method to nondimensionalize parameters if they are given dimensionally.
+        This method should be called after the dataclass is initialized.
+        """
+        if self._is_dimensional:
+            self.nondimensionalize_params()
+            self._is_dimensional = False
 
     @property
     @abstractmethod
@@ -55,6 +63,15 @@ class ContinuousGuidance(ABC):
         -------
         float
             The value of the control Lyapunov function.
+        """
+
+    @abstractmethod
+    def nondimensionalize_params(self) -> None:
+        """
+        Nondimensionalize the parameters of the guidance law.
+
+        This method should be implemented by subclasses to perform the necessary
+        nondimensionalization of their specific parameters.
         """
 
     def _A_matrix(self, state: jax.Array) -> jax.Array:
@@ -202,10 +219,3 @@ class ContinuousGuidance(ABC):
             # rotate from inertial frame to LVLH frame for GVE dynamics
             C_OI = rot_lvlh_inertial(state)
             return C_OI @ thrust_dir
-
-
-register_dataclass(
-    ContinuousGuidance,
-    data_fields=["params"],
-    meta_fields=["_is_dimensional"],
-)
