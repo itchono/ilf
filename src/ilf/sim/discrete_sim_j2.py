@@ -14,6 +14,11 @@ scanning for MEE states), with the target state at the start of the step held
 fixed during that scan. This is kept as a deliberate approximation: the
 discrete impulse is applied after the numerically propagated wait, and the
 closed-loop guidance corrects any residual error at subsequent impulses.
+
+If a ``propagate_j2`` call fails, active continuation stops at that step: no
+impulse is applied for the failed step, ``propagation_status`` reports the
+failure, and ``converged`` is false even if a CLF threshold would otherwise be
+satisfied. Attempted propagation statistics are still recorded.
 """
 
 from dataclasses import dataclass
@@ -73,11 +78,13 @@ class J2Diagnostics:
     final_clf : float
         CLF at the final epoch against the final target.
     converged : bool
-        Whether ``final_clf <= conv_tol``.
+        Whether ``final_clf <= conv_tol`` and every propagation succeeded
+        (``propagation_status == "ok"``).
     steps_executed : int
-        Number of executed impulses ``n``.
+        Number of successfully executed impulses ``n``. A failed propagation
+        stops active continuation and is not counted as an executed impulse.
     total_tof : float
-        Total elapsed time of the executed waits in seconds.
+        Total elapsed time of the successfully executed waits in seconds.
     j2_enabled : bool
         Whether J2 was enabled during propagation.
     propagate_target : bool
@@ -91,18 +98,19 @@ class J2Diagnostics:
     j2_max_steps : int
         Maximum solver steps allowed per propagation call.
     propagation_status : str
-        Aggregate propagation status: ``"ok"`` when every executed
+        Aggregate propagation status: ``"ok"`` when every attempted
         propagation succeeded (including ``dt_zero`` no-ops), otherwise the
         most severe failure status (e.g. ``"max_steps"``, ``"nonfinite"``).
     n_propagations : int
-        Number of ``propagate_j2`` calls performed (chaser plus propagated
-        target per executed step).
+        Number of ``propagate_j2`` calls attempted (chaser plus propagated
+        target per step, including failed attempts).
     total_solver_steps : int
-        Sum of solver steps (accepted plus rejected) over all propagations.
+        Sum of solver steps (accepted plus rejected) over all attempted
+        propagations.
     max_solver_steps : int
-        Largest solver step count in any single propagation.
+        Largest solver step count in any single propagation attempt.
     total_rejected_steps : int
-        Sum of rejected solver steps over all propagations.
+        Sum of rejected solver steps over all attempted propagations.
     """
 
     impulse_times: np.ndarray
@@ -250,17 +258,21 @@ def propagate_discrete_guidance_j2(
     active_np = np.asarray(active, dtype=bool)
     n = int(np.count_nonzero(active_np))
 
-    active_codes = np.asarray(step_status_codes)[:n]
-    failure_codes = active_codes[active_codes >= STATUS_MAX_STEPS]
+    # Aggregate attempted-propagation diagnostics over the full scan output:
+    # inactive/noop steps contribute zeros, while a failed propagation is
+    # recorded at its scan index even though it is excluded from `active`.
+    all_codes = np.asarray(step_status_codes)
+    failure_codes = all_codes[all_codes >= STATUS_MAX_STEPS]
     propagation_status = (
         status_name(int(failure_codes.max())) if failure_codes.size else "ok"
     )
-    n_propagations = int(np.sum(np.asarray(step_n_propagations)[:n]))
-    total_solver_steps = int(np.sum(np.asarray(step_solver_steps)[:n]))
+    n_propagations = int(np.sum(np.asarray(step_n_propagations)))
+    total_solver_steps = int(np.sum(np.asarray(step_solver_steps)))
+    all_max_solver_steps = np.asarray(step_max_solver_steps)
     max_solver_steps = (
-        int(np.max(np.asarray(step_max_solver_steps)[:n])) if n else 0
+        int(np.max(all_max_solver_steps)) if all_max_solver_steps.size else 0
     )
-    total_rejected_steps = int(np.sum(np.asarray(step_rejected_steps)[:n]))
+    total_rejected_steps = int(np.sum(np.asarray(step_rejected_steps)))
 
     wait_times_np = np.asarray(wait_times_nd)[:n]
     impulse_times = np.cumsum(wait_times_np) * float(nd.TU)
@@ -285,7 +297,9 @@ def propagate_discrete_guidance_j2(
         clf_before=np.asarray(clf_before)[:n],
         clf_after=clf_after_np,
         final_clf=float(final_clf),
-        converged=bool(float(final_clf) <= conv_tol),
+        converged=bool(
+            float(final_clf) <= conv_tol and propagation_status == "ok"
+        ),
         steps_executed=n,
         total_tof=float(np.sum(wait_times_np) * float(nd.TU)),
         j2_enabled=bool(j2_enabled),
@@ -365,12 +379,12 @@ def _j2_pdg_jit(
     initial_clf = guidance.clf(initial_state_nd, target_state_nd)
 
     def scan_body(carry, _):
-        state_nd, target_nd = carry
+        state_nd, target_nd, failed = carry
         curr_clf = guidance.clf(state_nd, target_nd)
         tg_mee_before = to_mee(target_nd, state_type)
 
         def op_branch(inner_carry):
-            state_c, target_c = inner_carry
+            state_c, target_c, _ = inner_carry
             wait_time = guidance.calculate_wait(state_c, target_c)
 
             maneuver_state, chaser_result = propagate_nd(wait_time, state_c)
@@ -397,26 +411,65 @@ def _j2_pdg_jit(
                 step_max_solver_steps = chaser_result.n_steps
                 step_rejected = chaser_result.n_rejected
 
-            delta_v = guidance.calculate_impulse(maneuver_state, maneuver_target)
-            new_state = apply_impulse(maneuver_state, delta_v, state_type)
-            clf_value = guidance.clf(new_state, maneuver_target)
+            propagation_ok = step_status_code < jnp.int32(STATUS_MAX_STEPS)
 
-            outputs = (
-                wait_time,
-                delta_v,
-                clf_value,
-                jnp.asarray(True),
-                to_mee(maneuver_state, state_type),
-                to_mee(new_state, state_type),
-                to_mee(maneuver_target, state_type),
-                curr_clf,
-                step_status_code,
-                n_prop,
-                step_solver_steps,
-                step_max_solver_steps,
-                step_rejected,
+            def applied_branch(_):
+                delta_v = guidance.calculate_impulse(
+                    maneuver_state, maneuver_target
+                )
+                new_state = apply_impulse(maneuver_state, delta_v, state_type)
+                clf_value = guidance.clf(new_state, maneuver_target)
+
+                outputs = (
+                    wait_time,
+                    delta_v,
+                    clf_value,
+                    jnp.asarray(True),
+                    to_mee(maneuver_state, state_type),
+                    to_mee(new_state, state_type),
+                    to_mee(maneuver_target, state_type),
+                    curr_clf,
+                    step_status_code,
+                    n_prop,
+                    step_solver_steps,
+                    step_max_solver_steps,
+                    step_rejected,
+                )
+                return (
+                    new_state,
+                    maneuver_target,
+                    jnp.asarray(False),
+                ), outputs
+
+            def failed_branch(_):
+                # Do not apply an impulse on failed propagation; freeze the
+                # carry so subsequent scan iterations take the noop branch,
+                # while retaining the attempted propagation status/stats.
+                state_c_mee = to_mee(state_c, state_type)
+                outputs = (
+                    jnp.asarray(0.0),
+                    jnp.zeros(3),
+                    curr_clf,
+                    jnp.asarray(False),
+                    state_c_mee,
+                    state_c_mee,
+                    tg_mee_before,
+                    curr_clf,
+                    step_status_code,
+                    n_prop,
+                    step_solver_steps,
+                    step_max_solver_steps,
+                    step_rejected,
+                )
+                return (
+                    state_c,
+                    target_c,
+                    jnp.asarray(True),
+                ), outputs
+
+            return jax.lax.cond(
+                propagation_ok, applied_branch, failed_branch, maneuver_state
             )
-            return (new_state, maneuver_target), outputs
 
         def noop_branch(inner_carry):
             zeros6 = jnp.zeros(6)
@@ -438,13 +491,12 @@ def _j2_pdg_jit(
             )
             return inner_carry, outputs
 
-        return jax.lax.cond(
-            curr_clf > conv_tol, op_branch, noop_branch, carry
-        )
+        should_operate = (curr_clf > conv_tol) & jnp.logical_not(failed)
+        return jax.lax.cond(should_operate, op_branch, noop_branch, carry)
 
     final_carry, scan_out = jax.lax.scan(
         scan_body,
-        (initial_state_nd, target_state_nd),
+        (initial_state_nd, target_state_nd, jnp.asarray(False)),
         length=max_steps,
     )
     (
@@ -463,7 +515,7 @@ def _j2_pdg_jit(
         step_rejected_steps,
     ) = scan_out
 
-    final_state_nd, final_target_nd = final_carry
+    final_state_nd, final_target_nd, _ = final_carry
     final_clf = guidance.clf(final_state_nd, final_target_nd)
 
     ch_mee_initial = to_mee(initial_state_nd, state_type)

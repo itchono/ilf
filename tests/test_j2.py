@@ -434,6 +434,8 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         conv_tol=1e-6,
         max_steps=1,
         j2_enabled=False,
+        j2_rtol=1e-10,
+        j2_atol=1e-10,
         propagate_target=False,
     )
 
@@ -444,13 +446,13 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         rtol=1e-12,
         atol=1e-9,
     )
-    # Adaptive rtol=atol=1e-8 leaves ~2e-5 relative component differences on
-    # the small out-of-plane impulse versus analytic two-body propagation.
+    # Tighten the adaptive propagator tolerances so the guard test retains the
+    # original analytic two-body cross-check tolerances (1e-6/1e-9).
     assert np.allclose(
         np.asarray(seq_j2.impulse_vals),
         np.asarray(seq_ref.impulse_vals),
-        rtol=1e-4,
-        atol=1e-6,
+        rtol=1e-6,
+        atol=1e-9,
     )
     assert np.allclose(np.asarray(clf_j2), np.asarray(clf_ref), rtol=1e-5, atol=1e-12)
     assert diag.steps_executed == 1
@@ -458,8 +460,8 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
     assert not diag.j2_enabled
     assert not diag.propagate_target
     assert diag.j2_solver == "Tsit5"
-    assert diag.j2_rtol == 1e-8
-    assert diag.j2_atol == 1e-8
+    assert diag.j2_rtol == 1e-10
+    assert diag.j2_atol == 1e-10
     assert diag.j2_max_steps == 4096
     assert diag.propagation_status == "ok"
     assert diag.n_propagations == 1
@@ -478,13 +480,16 @@ def test_j2_sim_two_body_target_moves_with_elements_constant():
         conv_tol=1e-6,
         max_steps=1,
         j2_enabled=False,
+        j2_rtol=1e-10,
+        j2_atol=1e-10,
         propagate_target=True,
     )
 
     assert len(seq) == 1
     target_imp = diag.target_mee_at_impulse[0]
+    # Tight propagator tolerances keep the original constant-element bound.
     assert np.allclose(
-        target_imp[:5], diag.target_mee_initial[:5], rtol=1e-6, atol=1e-7
+        target_imp[:5], diag.target_mee_initial[:5], rtol=1e-6, atol=1e-8
     )
     delta_L = _wrap_pi(target_imp[5] - diag.target_mee_initial[5])
     assert abs(delta_L) > 1e-4
@@ -608,7 +613,7 @@ def test_j2_sim_closed_loop_converges_with_j2():
     assert np.linalg.norm(final_err) < np.linalg.norm(init_err) * 1e-2
 
 
-def test_j2_sim_reports_propagation_failure_status():
+def test_j2_sim_propagation_failure_stops_and_is_not_converged():
     mee0 = keplerian_to_mee(KEP0_CHASER)
     meet = keplerian_to_mee(KEP0_TARGET)
     seq, clf, diag = propagate_discrete_guidance_j2(
@@ -621,12 +626,20 @@ def test_j2_sim_reports_propagation_failure_status():
         j2_max_steps=1,
         propagate_target=False,
     )
-    assert diag.steps_executed == 1
+    # The failed propagation aborts active continuation: no impulse is
+    # applied, the attempted stats/status are still surfaced, and the result
+    # is never reported as a valid converged trajectory.
+    assert diag.steps_executed == 0
+    assert len(seq) == 0
     assert diag.propagation_status == "max_steps"
+    assert diag.converged is False
+    assert diag.final_clf > 1e-6
     assert diag.n_propagations == 1
     assert diag.total_solver_steps >= 1
     assert diag.max_solver_steps == diag.total_solver_steps
+    assert np.asarray(seq.impulse_vals).shape == (0, 3)
     assert np.isfinite(np.asarray(seq.impulse_vals)).all()
+    assert np.asarray(clf).shape == (1,)
     assert np.isfinite(np.asarray(clf)).all()
 
 
@@ -720,6 +733,8 @@ def test_j2_discrete_sim_script_smoke(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr
     assert "J2 on vs off" in result.stdout
+    assert "propagation_status=ok" in result.stdout
+    assert "propagation stats:" in result.stdout
     assert "Figure saved to" in result.stdout
     assert output.exists()
     assert output.stat().st_size > 0

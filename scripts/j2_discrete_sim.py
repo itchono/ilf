@@ -461,7 +461,17 @@ def print_summary(results: dict[str, dict], law: str, output: Path) -> None:
             f"total_dv={case['total_dv']:.2f} m/s "
             f"tof={case['tof_h']:.3f} h "
             f"final_clf={case['final_clf']:.3e} "
-            f"converged={case['converged']}"
+            f"converged={case['converged']} "
+            f"propagation_status={diag.propagation_status}"
+        )
+        print(
+            "  propagation stats: "
+            f"n_propagations={diag.n_propagations} "
+            f"solver_steps={diag.total_solver_steps} "
+            f"(max_per_prop={diag.max_solver_steps}, "
+            f"rejected={diag.total_rejected_steps}); "
+            f"solver={diag.j2_solver}, rtol={diag.j2_rtol:g}, "
+            f"atol={diag.j2_atol:g}, j2_max_steps={diag.j2_max_steps}"
         )
         print(
             "  MEE error norm: "
