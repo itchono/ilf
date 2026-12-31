@@ -14,7 +14,6 @@ matplotlib.use("Agg")
 
 import jax.numpy as jnp
 import numpy as np
-from matplotlib import pyplot as plt
 
 from ilf.converters import keplerian_to_mee
 from ilf.guidance import ImpIlgen
@@ -55,11 +54,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=1e-6,
         help="CLF convergence tolerance. Default: 1e-6.",
-    )
-    parser.add_argument(
-        "--show",
-        action="store_true",
-        help="Show the trajectory plot after saving (opt-in).",
     )
     args = parser.parse_args(argv)
     if args.max_steps < 1:
@@ -110,12 +104,6 @@ def main(argv: list[str] | None = None) -> None:
         t = np.linspace(0.0, total_tof, 500)
         save_path = args.output_dir / "impilgen_trajectory.pdf"
         impulses.plot_trajectory(t, save_path=str(save_path), show=False)
-        # ``plot_trajectory`` defers savefig to a close_event that Agg does
-        # not emit, so save the current figure explicitly before closing.
-        plt.gcf().savefig(save_path, dpi=300, bbox_inches="tight")
-        if args.show:
-            plt.show()
-        plt.close("all")
         print(f"Wrote {save_path}")
 
 

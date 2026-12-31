@@ -1,0 +1,365 @@
+import matplotlib
+
+matplotlib.use("Agg")
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from matplotlib import pyplot as plt
+from matplotlib.figure import Figure
+
+from ilf.guidance.framework import DiscreteGuidance
+from ilf.nondim import MU_EARTH
+from ilf.orbit import propagate_lagrange_dim
+from ilf.plotting import (
+    FIG_LARGE,
+    FIG_SMALL,
+    finish_figure,
+    plot_clf,
+    plot_control_history,
+    plot_elements,
+    plot_impulse_stem,
+    plot_trajectory_3d,
+)
+from ilf.sequence import ImpulseSequence
+from ilf.trajectory import Trajectory
+
+
+class _ToyDiscreteGuidance(DiscreteGuidance):
+    """Minimal discrete guidance law for effectivity-scan plotting tests."""
+
+    @property
+    def state_type(self) -> str:
+        return "mee"
+
+    def nondimensionalize_params(self) -> None:
+        pass
+
+    def clf(self, state, target):
+        dx = state[:5] - target[:5]
+        return jnp.sum(dx * dx)
+
+    def wait_for_max_effectivity(self, state, target):
+        return jnp.asarray(0.5)
+
+
+def _circular_trajectory(
+    radius: float = 7000e3, n: int = 50, periods: float = 1.0, **kwargs
+) -> Trajectory:
+    r0 = np.array([radius, 0.0, 0.0])
+    v_circ = np.sqrt(MU_EARTH / radius)
+    v0 = np.array([0.0, v_circ, 0.0])
+    period = 2.0 * np.pi * np.sqrt(radius**3 / MU_EARTH)
+    times = np.linspace(0.0, periods * period, n)
+    states = []
+    for t_eval in times:
+        r, v = propagate_lagrange_dim(float(t_eval), r0, v0, MU_EARTH)
+        states.append(np.concatenate([np.asarray(r), np.asarray(v)]))
+    return Trajectory(
+        times=times, states=np.asarray(states), state_type="cartesian", **kwargs
+    )
+
+
+def _simple_sequence() -> ImpulseSequence:
+    radius = 7000e3
+    r0 = np.array([radius, 0.0, 0.0])
+    v_circ = np.sqrt(MU_EARTH / radius)
+    v0 = np.array([0.0, v_circ, 0.0])
+    return ImpulseSequence(
+        r0=jnp.asarray(r0),
+        v0=jnp.asarray(v0),
+        impulse_times=jnp.asarray([0.0, 1800.0, 7200.0]),
+        impulse_vals=jnp.asarray(
+            [[10.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 5.0]]
+        ),
+        mu=MU_EARTH,
+    )
+
+
+def test_finish_figure_saves_pdf_no_show_by_default(tmp_path, monkeypatch):
+    show_calls = []
+    monkeypatch.setattr(plt, "show", lambda *a, **k: show_calls.append(True))
+
+    fig, ax = plt.subplots(figsize=FIG_SMALL)
+    ax.plot([0.0, 1.0], [0.0, 1.0])
+    save_path = tmp_path / "nested" / "figure.pdf"
+    recorded = {}
+    original_savefig = fig.savefig
+
+    def spy_savefig(*args, **kwargs):
+        recorded.update(kwargs)
+        return original_savefig(*args, **kwargs)
+
+    fig.savefig = spy_savefig
+    returned = finish_figure(fig, save_path=save_path)
+
+    assert returned is fig
+    assert save_path.exists()
+    assert save_path.read_bytes().startswith(b"%PDF")
+    assert recorded["dpi"] == 300
+    assert recorded["bbox_inches"] == "tight"
+    assert show_calls == []
+    assert not plt.fignum_exists(fig.number)
+
+    # show=True invokes plt.show and leaves the figure open.
+    fig2, _ = plt.subplots(figsize=FIG_SMALL)
+    save_path2 = tmp_path / "shown.pdf"
+    finish_figure(fig2, save_path=save_path2, show=True)
+    assert show_calls == [True]
+    assert save_path2.read_bytes().startswith(b"%PDF")
+    assert plt.fignum_exists(fig2.number)
+    plt.close(fig2)
+
+    # No save path and show=False closes without showing.
+    fig3, _ = plt.subplots(figsize=FIG_SMALL)
+    finish_figure(fig3)
+    assert show_calls == [True]
+    assert not plt.fignum_exists(fig3.number)
+
+
+def test_plot_clf_figure_size_lines_and_validation(monkeypatch):
+    show_calls = []
+    monkeypatch.setattr(plt, "show", lambda *a, **k: show_calls.append(True))
+
+    clf = np.array([0.5, 0.1, 0.001])
+    times = np.array([0.0, 3600.0, 7200.0])
+    fig = plot_clf(clf, times, conv_tol=1e-2, title="CLF test")
+
+    assert tuple(fig.get_size_inches()) == FIG_SMALL
+    assert len(fig.axes) == 1
+    ax = fig.axes[0]
+    assert len(ax.lines) == 2
+    assert ax.get_title() == "CLF test"
+    assert ax.get_xlabel() == "Time (h)"
+    assert np.allclose(ax.lines[0].get_xdata(), [0.0, 1.0, 2.0])
+    assert np.allclose(ax.lines[0].get_ydata(), clf)
+    assert ax.lines[1].get_ydata()[0] == pytest.approx(1e-2)
+    assert show_calls == []
+    plt.close(fig)
+
+    fig_step = plot_clf(clf)
+    assert fig_step.axes[0].get_xlabel() == "Step"
+    assert np.allclose(fig_step.axes[0].lines[0].get_xdata(), [0, 1, 2])
+    plt.close(fig_step)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        plot_clf([])
+    with pytest.raises(ValueError, match="same shape"):
+        plot_clf(clf, times[:2])
+    with pytest.raises(ValueError, match="finite"):
+        plot_clf([1.0, np.nan])
+
+
+def test_plot_impulse_stem_renders_impulses():
+    seq = _simple_sequence()
+    fig = plot_impulse_stem(seq)
+
+    assert tuple(fig.get_size_inches()) == FIG_SMALL
+    assert len(fig.axes) == 1
+    ax = fig.axes[0]
+    assert ax.get_xlabel() == "Time (h)"
+    assert "m/s" in ax.get_ylabel()
+    # Ball-and-stick: one LineCollection of vertical stems + one marker line.
+    assert len(ax.collections) == 1
+    assert len(ax.collections[0].get_segments()) == 3
+    marker_lines = [line for line in ax.lines if line.get_marker() == "o"]
+    assert len(marker_lines) == 1
+    assert np.allclose(marker_lines[0].get_xdata(), [0.0, 0.5, 2.0])
+    assert np.allclose(marker_lines[0].get_ydata(), [10.0, 20.0, 5.0])
+    plt.close(fig)
+
+    fig_raw = plot_impulse_stem(
+        np.array([0.0, 3600.0]),
+        np.array([[3.0, 4.0, 0.0], [0.0, 6.0, 8.0]]),
+        time_unit="s",
+    )
+    raw_ax = fig_raw.axes[0]
+    assert raw_ax.get_xlabel() == "Time (s)"
+    assert len(raw_ax.collections[0].get_segments()) == 2
+    raw_markers = [line for line in raw_ax.lines if line.get_marker() == "o"]
+    assert np.allclose(raw_markers[0].get_ydata(), [5.0, 10.0])
+    plt.close(fig_raw)
+
+    empty = ImpulseSequence(
+        r0=jnp.zeros(3),
+        v0=jnp.zeros(3),
+        impulse_times=jnp.zeros((0,)),
+        impulse_vals=jnp.zeros((0, 3)),
+        mu=MU_EARTH,
+    )
+    fig_empty = plot_impulse_stem(empty)
+    assert len(fig_empty.axes) == 1
+    assert len(fig_empty.axes[0].collections) == 0
+    plt.close(fig_empty)
+
+    with pytest.raises(ValueError, match="matching"):
+        plot_impulse_stem([0.0, 1.0], [1.0])
+    with pytest.raises(ValueError, match="time_unit"):
+        plot_impulse_stem(seq, time_unit="days")
+
+
+def test_plot_elements_two_by_three_grid_and_target(tmp_path):
+    chaser = _circular_trajectory(radius=7000e3, n=20)
+    target = _circular_trajectory(radius=7200e3, n=20)
+
+    fig = plot_elements(chaser, target=target, title="Elements")
+    assert tuple(fig.get_size_inches()) == FIG_LARGE
+    assert len(fig.axes) == 6
+    for ax in fig.axes:
+        assert len(ax.lines) == 2
+    assert fig.axes[0].get_ylabel() == "a (km)"
+    assert fig.axes[0].get_legend() is not None
+    assert fig.axes[3].get_xlabel() == "Time (h)"
+    assert fig.axes[5].get_xlabel() == "Time (h)"
+    assert np.allclose(fig.axes[0].lines[0].get_ydata(), 7000.0, rtol=1e-9)
+    assert np.allclose(fig.axes[0].lines[1].get_ydata(), 7200.0, rtol=1e-9)
+    plt.close(fig)
+
+    # MEE display from a Cartesian trajectory.
+    fig_mee = plot_elements(chaser, state_type="mee")
+    assert len(fig_mee.axes) == 6
+    assert fig_mee.axes[0].get_ylabel() == "a (km)"
+    assert "L" in fig_mee.axes[5].get_ylabel()
+    for ax in fig_mee.axes:
+        assert len(ax.lines) == 1
+    plt.close(fig_mee)
+
+    # Raw states + times, display defaults to Keplerian.
+    fig_raw = plot_elements(
+        np.asarray(chaser.states),
+        chaser.times,
+        state_type="cartesian",
+        save_path=tmp_path / "elements.pdf",
+    )
+    assert len(fig_raw.axes) == 6
+    assert (tmp_path / "elements.pdf").read_bytes().startswith(b"%PDF")
+    assert not plt.fignum_exists(fig_raw.number)
+    assert fig_raw.axes[0].get_ylabel() == "a (km)"
+
+    with pytest.raises(ValueError, match="times are required"):
+        plot_elements(np.asarray(chaser.states))
+
+
+def test_plot_control_history():
+    controls = np.array(
+        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+    )
+    base = _circular_trajectory(radius=7000e3, n=3)
+    times = base.times.copy()
+    traj = Trajectory(
+        times=times,
+        states=base.states,
+        controls=controls,
+        control_type="accel_lvlh",
+    )
+
+    fig = plot_control_history(traj)
+    assert tuple(fig.get_size_inches()) == FIG_SMALL
+    assert len(fig.axes) == 1
+    ax = fig.axes[0]
+    assert len(ax.lines) == 3
+    assert ax.get_xlabel() == "Time (h)"
+    assert "accel_lvlh" in ax.get_ylabel()
+    assert ax.get_legend() is not None
+    assert np.allclose(ax.lines[0].get_ydata(), controls[:, 0])
+    plt.close(fig)
+
+    fig_raw = plot_control_history(controls, times=times)
+    assert len(fig_raw.axes[0].lines) == 3
+    plt.close(fig_raw)
+
+    traj_no_controls = _circular_trajectory(radius=7000e3, n=10)
+    with pytest.raises(ValueError, match="No control history"):
+        plot_control_history(traj_no_controls)
+    with pytest.raises(ValueError, match="matching"):
+        plot_control_history(controls, times=times[:2])
+
+
+def test_plot_trajectory_3d_earth_and_impulses(tmp_path):
+    traj = _circular_trajectory(radius=7000e3, n=40)
+    seq = _simple_sequence()
+
+    fig = plot_trajectory_3d(traj, impulses=seq, title="3D orbit")
+    assert tuple(fig.get_size_inches()) == FIG_LARGE
+    ax = fig.axes[0]
+    assert ax.name == "3d"
+    assert ax.get_title() == "3D orbit"
+    # Earth surface, trajectory collection, impulse scatter.
+    assert len(ax.collections) >= 3
+    labels = [text.get_text() for text in ax.get_legend().get_texts()]
+    assert "Impulses" in labels
+    plt.close(fig)
+
+    # Target overlay and raw impulse positions.
+    target = _circular_trajectory(radius=7200e3, n=20)
+    impulse_positions = np.array(
+        [[7000e3, 0.0, 0.0], [0.0, 7000e3, 0.0]]
+    )
+    fig2 = plot_trajectory_3d(
+        times=traj.times,
+        states=traj.states,
+        target=target,
+        impulses=impulse_positions,
+    )
+    labels2 = [text.get_text() for text in fig2.axes[0].get_legend().get_texts()]
+    assert "Target" in labels2
+    assert "Impulses" in labels2
+    plt.close(fig2)
+
+    save_path = tmp_path / "traj3d.pdf"
+    fig3 = plot_trajectory_3d(traj, save_path=save_path)
+    assert save_path.read_bytes().startswith(b"%PDF")
+    assert not plt.fignum_exists(fig3.number)
+
+    with pytest.raises(ValueError, match="Provide a Trajectory"):
+        plot_trajectory_3d()
+    with pytest.raises(ValueError, match="either a Trajectory"):
+        plot_trajectory_3d(traj, times=traj.times)
+
+
+def test_impulse_sequence_plot_trajectory_saves_immediately(tmp_path, monkeypatch):
+    show_calls = []
+    monkeypatch.setattr(plt, "show", lambda *a, **k: show_calls.append(True))
+
+    seq = _simple_sequence()
+    times = np.linspace(0.0, float(seq.impulse_times[-1]), 20)
+    save_path = tmp_path / "seq_traj.pdf"
+
+    fig = seq.plot_trajectory(times, save_path=str(save_path), show=False)
+    assert save_path.exists()
+    assert save_path.read_bytes().startswith(b"%PDF")
+    assert show_calls == []
+    assert not plt.fignum_exists(fig.number)
+
+    # Legacy interactive default when neither save_path nor show is given.
+    fig_legacy = seq.plot_trajectory(times)
+    assert show_calls == [True]
+    assert plt.fignum_exists(fig_legacy.number)
+    plt.close(fig_legacy)
+
+
+def test_plot_effectivity_scan_saves_headlessly(tmp_path, monkeypatch):
+    show_calls = []
+    monkeypatch.setattr(plt, "show", lambda *a, **k: show_calls.append(True))
+
+    guidance = _ToyDiscreteGuidance(params={}, gamma=1.0)
+    state = jnp.array([1.1, 0.01, 0.0, 0.0, 0.0, 0.0])
+    target = jnp.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    save_path = tmp_path / "effectivity.pdf"
+    fig = guidance.plot_effectivity_scan(
+        state, target, num_points=10, save_path=save_path
+    )
+    assert isinstance(fig, Figure)
+    assert tuple(fig.get_size_inches()) == FIG_SMALL
+    assert len(fig.axes) == 1
+    assert len(fig.axes[0].lines) >= 2
+    assert save_path.read_bytes().startswith(b"%PDF")
+    assert show_calls == []
+    assert not plt.fignum_exists(fig.number)
+
+    # Default (no save path, show=False) returns an open figure without show.
+    fig_default = guidance.plot_effectivity_scan(state, target, num_points=5)
+    assert show_calls == []
+    assert plt.fignum_exists(fig_default.number)
+    plt.close(fig_default)

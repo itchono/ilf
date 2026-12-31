@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 import jax
@@ -13,6 +14,7 @@ from ..converters import (
 )
 from ..gve import gve_kep, gve_mee
 from ..orbit import propagate_lagrange_cart, sma_from_state, time_since_periapsis
+from ..plotting import FIG_SMALL, apply_style, finish_figure
 from ..states import to_cartesian
 from ..utils.min_scalar import minimize_scalar_bounded
 
@@ -273,9 +275,36 @@ class DiscreteGuidance(ContinuousGuidance):
         return self.effectivity(propagated_state, target)
 
     def plot_effectivity_scan(
-        self, state: jax.Array, target: jax.Array, num_points: int = 100
+        self,
+        state: jax.Array,
+        target: jax.Array,
+        num_points: int = 100,
+        save_path: str | Path | None = None,
+        show: bool = False,
     ):
-        plt.style.use("ilf.plotstyle")
+        """
+        Plot effectivity over the next orbit and return the figure.
+
+        Parameters
+        ----------
+        state : jax.Array
+            Current canonical state.
+        target : jax.Array
+            Canonical target state.
+        num_points : int, optional
+            Number of scan samples. Default is 100.
+        save_path : str or Path, optional
+            If given, save the figure immediately (300 dpi, tight bounding
+            box) and close it unless ``show=True``.
+        show : bool, optional
+            Show interactively when True. Default is False (headless).
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The created figure.
+        """
+        apply_style()
 
         match self.state_type:
             case "cartesian":
@@ -293,13 +322,15 @@ class DiscreteGuidance(ContinuousGuidance):
         )
 
         best_pt = self.wait_for_max_effectivity(state, target)
-        _, ax = plt.subplots(1, 1, figsize=(3.5, 2.5))
+        fig, ax = plt.subplots(1, 1, figsize=FIG_SMALL)
         ax.plot(scan_points, effectivity_values, label="Effectivity Scan")
         ax.axvline(best_pt, color="red", linestyle="--", label="Max Effectivity Point")
         ax.set_xlabel("Time-like Variable")
         ax.set_ylabel("Effectivity")
         ax.legend()
-        plt.show()
+        if save_path is not None or show:
+            finish_figure(fig, save_path=save_path, show=show)
+        return fig
 
     def wait_for_max_effectivity(self, state: jax.Array, target: jax.Array) -> float:
         """
