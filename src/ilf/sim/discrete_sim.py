@@ -10,7 +10,7 @@ from ..converters import (
     keplerian_to_cartesian,
     mee_to_cartesian,
 )
-from ..guidance.discrete_guidance import DiscreteGuidance
+from ..guidance.framework import DiscreteGuidance
 from ..orbit import (
     propagate_lagrange_cart,
     propagate_lagrange_kep,
@@ -24,7 +24,7 @@ def propagate_discrete_guidance(
     initial_state: jax.Array,
     target_state: jax.Array,
     conv_tol: float,
-    max_steps: int = 100,
+    max_steps: int = 50,
 ) -> tuple[ImpulseSequence, jax.Array]:
     """
     Propagate a discrete guidance law to generate an impulse sequence.
@@ -60,7 +60,7 @@ def pdg_jit(
     initial_state: jax.Array,
     target_state: jax.Array,
     conv_tol: float,
-    max_steps: int = 100,
+    max_steps: int,
 ) -> tuple[tuple, jax.Array]:
     """
     JIT helper; returns a shape with length equal to max_steps,
@@ -152,3 +152,20 @@ def pdg_jit(
             v0 = cart0[3:6]
 
     return (r0, v0, impulse_times, impulse_vals, nd.MU_EARTH), clf_values
+
+
+def generate_effectivity_plot(
+    guidance: DiscreteGuidance,
+    state: jax.Array,
+    target: jax.Array,
+):
+    match guidance.state_type:
+        case "cartesian":
+            curr_state_nd = nd.nondimensionalize_cartesian(state)
+            target_state_nd = nd.nondimensionalize_cartesian(target)
+
+        case "kep" | "mee":
+            curr_state_nd = nd.nondimensionalize_elements(state)
+            target_state_nd = nd.nondimensionalize_elements(target)
+
+    guidance.plot_effectivity_scan(curr_state_nd, target_state_nd)

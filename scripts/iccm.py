@@ -1,5 +1,4 @@
 import numpy as np
-from matplotlib import pyplot as plt
 
 from ilf.converters import keplerian_to_cartesian
 from ilf.guidance import ICCM
@@ -22,12 +21,16 @@ iccm = ICCM(
     gamma=100.0,
 )
 
-for i in range(50):
-    impulses, clf_values = propagate_discrete_guidance(
-        initial_state=cart0,
-        target_state=cartt,
-        guidance=iccm,
-        conv_tol=1e-6,
-        max_steps=10,
-    )
-    print(f"Final Lyapunov function value: {clf_values[-1]:.6e}")
+impulses, clf_values = propagate_discrete_guidance(
+    initial_state=cart0,
+    target_state=cartt,
+    guidance=iccm,
+    conv_tol=1e-6,
+    max_steps=50,
+)
+
+print(impulses.as_latex_table())
+
+t = np.linspace(0, impulses.impulse_times[-1], 500)
+
+impulses.plot_trajectory(t)

@@ -1,5 +1,3 @@
-from .continuous_guidance import ContinuousGuidance
-from .discrete_guidance import DiscreteGuidance
-from .instances import CCM, ICCM
+from .laws import CCM, ICCM, Ilgen, ImpIlgen, IQLaw, QLaw
 
-__all__ = ["CCM", "ICCM", "ContinuousGuidance", "DiscreteGuidance"]
+__all__ = ["CCM", "ICCM", "IQLaw", "Ilgen", "ImpIlgen", "QLaw"]

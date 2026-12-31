@@ -4,13 +4,14 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from jax.tree_util import register_dataclass
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Line3DCollection
 
+from .logging import logger
 from .orbit import propagate_lagrange_dim
 
 
+@jax.tree_util.register_dataclass
 @dataclass
 class ImpulseSequence:
     """
@@ -186,7 +187,12 @@ class ImpulseSequence:
             velocities.append(v)
         return np.array(positions), np.array(velocities)
 
-    def plot_trajectory(self, t: jax.Array, save_path: str | None = None):
+    def plot_trajectory(
+        self,
+        t: jax.Array,
+        save_path: str | None = None,
+        show: bool = False,
+    ):
         """
         Plot the trajectory of the spacecraft in 3D,
         showing impulses as points along the trajectory.
@@ -202,7 +208,7 @@ class ImpulseSequence:
         pos_ckpts, _ = self.pos_vel_at_impulses
 
         fig = plt.figure()
-        ax: Axes3D = fig.add_subplot(111, projection="3d")
+        ax: Axes3D = fig.add_subplot(111, projection="3d", computed_zorder=False)
 
         # Earth wireframe
         u = np.linspace(0, 2 * np.pi, 100)
@@ -227,6 +233,7 @@ class ImpulseSequence:
             pos_ckpts[:, 2],
             color="red",
             label="Impulse Points",
+            zorder=20,
         )
         ax.legend()
         ax.set_xlabel("X (m)")
@@ -241,12 +248,72 @@ class ImpulseSequence:
 
         # aim camera to be normal to the plane of the initial orbit
         normal_vec = np.cross(self.r0, self.v0)
-        ax.view_init(elev=90, azim=np.degrees(np.arctan2(normal_vec[1], normal_vec[0])))
+        ax.view_init(
+            elev=np.arcsin(normal_vec[2] / np.linalg.norm(normal_vec)) * 180 / np.pi,
+            azim=np.arctan2(normal_vec[1], normal_vec[0]) * 180 / np.pi,
+        )
 
-        if save_path:
-            plt.savefig(save_path, bbox_inches="tight", dpi=300)
+        # show/export
+        if not show and not save_path:
+            show = True  # default to showing if no save path is provided
+            logger.warning(
+                "No save path provided for trajectory plot. Defaulting to showing the plot."
+            )
 
-        plt.show()
+        if save_path is not None:
 
+            def on_close(event):
+                event.canvas.figure.savefig(save_path, dpi=300, bbox_inches="tight")
+                print("Figure saved.")
 
-register_dataclass(ImpulseSequence)
+            fig.canvas.mpl_connect("close_event", on_close)
+
+        if show:
+            plt.show()
+
+    def as_latex_table(self, clf_values: np.ndarray | None = None) -> str:
+        """
+        Generate a LaTeX table representation of the impulse sequence.
+
+        """
+        if clf_values is None:
+            heading = r"        Impulse \#       & {Wait Time \\ ({\unit{\second}})} & {Impulse \(\Delta v\) \\ (\unit{\meter\per\second})} \\ "
+            rows = [
+                f"        {index}                & {wait_time:.2f}    & {dv:.2f} \\\\"
+                for index, (wait_time, dv) in enumerate(
+                    zip(self.wait_times, self.impulse_dvs, strict=True),
+                    start=1,
+                )
+            ]
+
+        else:
+            heading = r"        Impulse \#       & {Wait Time \\ ({\unit{\second}})} & {Impulse \(\Delta v\) \\ (\unit{\meter\per\second})} & {Value of CLF \\ After Impulse \\ (Nondimensional)} \\ "
+
+            rows = [
+                rf"        \text{{(Initial)}} &            &         & {clf_values[0]:.4e} \\"
+            ]
+            rows.extend(
+                f"        {index}                & {wait_time:.2f}    & {dv:.2f}  & {value:.4e} \\\\"
+                for index, (wait_time, dv, value) in enumerate(
+                    zip(self.wait_times, self.impulse_dvs, clf_values[1:], strict=True),
+                    start=1,
+                )
+            )
+        rows.extend(
+            [
+                "        \\midrule",
+                f"        \\text{{(Total)}}   & {self.wait_times.sum():.2f}   & {self.impulse_dvs.sum():.2f}              \\\\ ",
+                "        \\bottomrule",
+            ]
+        )
+
+        return "\n".join(
+            [
+                r"\begin{tblr}{row{2-Z}={mode=dmath},column{4}={cmd=\num},row{1}={font=\bfseries,cmd={}}, colspec={crrr}}",
+                "        \\toprule",
+                heading,
+                "        \\midrule",
+                *rows,
+                "    \\end{tblr}",
+            ]
+        )

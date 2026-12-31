@@ -2,17 +2,14 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
-from jax.tree_util import register_dataclass
 
 from ilf.nondim import LU
 
 from ..orbit import eccentricity_vec
-from .continuous_guidance import ContinuousGuidance
-from .discrete_guidance import DiscreteGuidance
 
 
 @dataclass
-class CCM(ContinuousGuidance):
+class CCMDef:
     """
     CCM guidance law based on Cartesian state.
 
@@ -24,6 +21,8 @@ class CCM(ContinuousGuidance):
     rp_min: float
 
     """
+
+    params: dict[str, float]
 
     @property
     def state_type(self) -> str:
@@ -73,23 +72,3 @@ class CCM(ContinuousGuidance):
         penalty = jnp.exp(kp * (1 - rp / rp_min))
 
         return (1 + wp * penalty) * self.ccm_base_clf(state, target)
-
-
-@dataclass
-class ICCM(CCM, DiscreteGuidance):
-    """
-    ICCM guidance law based on Cartesian state.
-
-    Params
-    ------
-    k: float
-    kp: float
-    wp: float
-    rp_min: float
-
-    """
-
-
-register_dataclass(
-    ICCM, data_fields=["params", "gamma"], meta_fields=["_is_dimensional"]
-)
