@@ -7,7 +7,18 @@ authors = [
     { name = "Mingde Yin", email = "mingdeyin@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = ["jax", "matplotlib", "tqdm"]
+dependencies = [
+    "jax==0.12.2",
+    "diffrax==0.7.2",
+    "equinox==0.13.8",
+    "optimistix==0.1.0",
+    "lineax==0.1.1",
+    "jaxtyping==0.3.11",
+    "wadler-lindig==0.1.8",
+    "typing-extensions==4.16.0",
+    "matplotlib",
+    "tqdm",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.15,<0.14.0"]
