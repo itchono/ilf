@@ -278,17 +278,17 @@ def plot_results(
         (1, "$f$", 1.0, 1),
         (2, "$g$", 1.0, 2),
     ]
-    for _, label, scale, idx in elem_specs:
+    for col, label, scale, idx in elem_specs:
         ax = axes_flat[idx]
         ax.plot(
             on_t_s / 3600.0,
-            on_ch[:, 0] * scale,
+            on_ch[:, col] * scale,
             color="black",
             label="Chaser (J2)",
         )
         ax.plot(
             on_tg_t / 3600.0,
-            on_tg[:, 0] * scale,
+            on_tg[:, col] * scale,
             color="tab:red",
             linestyle="--",
             label="Target (J2)",

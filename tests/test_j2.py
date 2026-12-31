@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -69,7 +70,9 @@ def test_j2_constants_and_scaling():
 def test_j2_accel_cart_matches_analytic_formula():
     r = np.array([1.2, -0.3, 0.8])
     state = np.concatenate([r, [0.1, 0.2, 0.3]])
-    expected = _analytic_j2_accel_cart(r, mu=1.0, j2=J2_EARTH, r_body=R_BODY_ND)
+    expected = _j2_accel_from_potential(
+        r, mu=1.0, j2=J2_EARTH, r_body=R_BODY_ND
+    )
     got = np.asarray(j2_accel_cart(state, mu=1.0, j2=J2_EARTH, r_body=R_BODY_ND))
     # Let the function use its default scaling too.
     got_default = np.asarray(j2_accel_cart(state))
@@ -448,17 +451,15 @@ def test_j2_discrete_sim_script_smoke(tmp_path: Path):
     assert output.read_bytes().startswith(b"%PDF-")
 
 
-def _analytic_j2_accel_cart(
+def _j2_accel_from_potential(
     r: np.ndarray, mu: float, j2: float, r_body: float
 ) -> np.ndarray:
-    """Independent NumPy J2 acceleration formula for formula tests."""
-    r_norm = np.linalg.norm(r)
-    z2_over_r2 = r[2] ** 2 / r_norm**2
-    factor = -1.5 * j2 * mu * r_body**2 / r_norm**5
-    return factor * np.array(
-        [
-            r[0] * (1.0 - 5.0 * z2_over_r2),
-            r[1] * (1.0 - 5.0 * z2_over_r2),
-            r[2] * (3.0 - 5.0 * z2_over_r2),
-        ]
-    )
+    """Independent J2 acceleration from the negative gradient of its potential."""
+    r_vec = jnp.asarray(r, dtype=float)
+
+    def potential(x: jax.Array) -> jax.Array:
+        r_norm = jnp.linalg.norm(x)
+        p2 = 0.5 * (3.0 * (x[2] / r_norm) ** 2 - 1.0)
+        return mu * j2 * r_body**2 * p2 / r_norm**3
+
+    return np.asarray(-jax.grad(potential)(r_vec))
