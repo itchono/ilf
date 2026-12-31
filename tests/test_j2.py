@@ -434,7 +434,6 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         conv_tol=1e-6,
         max_steps=1,
         j2_enabled=False,
-        n_substeps=256,
         propagate_target=False,
     )
 
@@ -445,18 +444,28 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         rtol=1e-12,
         atol=1e-9,
     )
+    # Adaptive rtol=atol=1e-8 leaves ~2e-5 relative component differences on
+    # the small out-of-plane impulse versus analytic two-body propagation.
     assert np.allclose(
         np.asarray(seq_j2.impulse_vals),
         np.asarray(seq_ref.impulse_vals),
-        rtol=1e-6,
-        atol=1e-9,
+        rtol=1e-4,
+        atol=1e-6,
     )
     assert np.allclose(np.asarray(clf_j2), np.asarray(clf_ref), rtol=1e-5, atol=1e-12)
     assert diag.steps_executed == 1
     assert diag.converged is False
     assert not diag.j2_enabled
     assert not diag.propagate_target
-    assert diag.n_substeps == 256
+    assert diag.j2_solver == "Tsit5"
+    assert diag.j2_rtol == 1e-8
+    assert diag.j2_atol == 1e-8
+    assert diag.j2_max_steps == 4096
+    assert diag.propagation_status == "ok"
+    assert diag.n_propagations == 1
+    assert diag.total_solver_steps > 0
+    assert diag.max_solver_steps == diag.total_solver_steps
+    assert diag.total_rejected_steps >= 0
 
 
 def test_j2_sim_two_body_target_moves_with_elements_constant():
@@ -469,18 +478,19 @@ def test_j2_sim_two_body_target_moves_with_elements_constant():
         conv_tol=1e-6,
         max_steps=1,
         j2_enabled=False,
-        n_substeps=128,
         propagate_target=True,
     )
 
     assert len(seq) == 1
     target_imp = diag.target_mee_at_impulse[0]
     assert np.allclose(
-        target_imp[:5], diag.target_mee_initial[:5], rtol=1e-6, atol=1e-8
+        target_imp[:5], diag.target_mee_initial[:5], rtol=1e-6, atol=1e-7
     )
     delta_L = _wrap_pi(target_imp[5] - diag.target_mee_initial[5])
     assert abs(delta_L) > 1e-4
     assert diag.propagate_target
+    assert diag.propagation_status == "ok"
+    assert diag.n_propagations == 2
 
 
 def test_j2_sim_fixed_target_keeps_target_constant_with_j2():
@@ -493,7 +503,6 @@ def test_j2_sim_fixed_target_keeps_target_constant_with_j2():
         conv_tol=1e-6,
         max_steps=2,
         j2_enabled=True,
-        n_substeps=32,
         propagate_target=False,
     )
     assert diag.steps_executed == len(seq) == 2
@@ -504,6 +513,9 @@ def test_j2_sim_fixed_target_keeps_target_constant_with_j2():
         np.asarray(diag.target_mee_at_impulse)
         == np.broadcast_to(diag.target_mee_initial, (2, 6))
     )
+    assert diag.propagation_status == "ok"
+    assert diag.n_propagations == 2
+    assert diag.total_solver_steps > 0
 
 
 def test_j2_sim_smoke_j2_enabled_and_target_drifts():
@@ -516,7 +528,6 @@ def test_j2_sim_smoke_j2_enabled_and_target_drifts():
         conv_tol=1e-6,
         max_steps=2,
         j2_enabled=True,
-        n_substeps=32,
         propagate_target=True,
     )
     assert diag.steps_executed == len(seq) == 2
@@ -530,6 +541,11 @@ def test_j2_sim_smoke_j2_enabled_and_target_drifts():
     assert diag.clf_before.shape == (2,)
     assert diag.clf_after.shape == (2,)
     assert diag.total_tof == pytest.approx(float(seq.impulse_times[-1]), rel=1e-12)
+    assert diag.propagation_status == "ok"
+    assert diag.n_propagations == 4
+    assert diag.total_solver_steps > 0
+    assert 0 < diag.max_solver_steps <= diag.total_solver_steps
+    assert diag.total_rejected_steps >= 0
     # Target drifts secularly under J2 (not just true longitude).
     drift = np.max(np.abs(diag.target_mee_final[:5] - diag.target_mee_initial[:5]))
     assert drift > 1e-6
@@ -541,7 +557,6 @@ def test_j2_sim_j2_toggle_changes_trajectory():
     kwargs = {
         "conv_tol": 1e-6,
         "max_steps": 2,
-        "n_substeps": 32,
         "propagate_target": True,
     }
     seq_off, _, diag_off = propagate_discrete_guidance_j2(
@@ -575,10 +590,10 @@ def test_j2_sim_closed_loop_converges_with_j2():
         conv_tol=1e-6,
         max_steps=8,
         j2_enabled=True,
-        n_substeps=32,
         propagate_target=True,
     )
     assert diag.converged is True
+    assert diag.propagation_status == "ok"
     assert len(seq) < 8
     assert float(clf[-1]) <= 1e-6
     assert np.asarray(clf)[0] > 1e-2
@@ -593,6 +608,91 @@ def test_j2_sim_closed_loop_converges_with_j2():
     assert np.linalg.norm(final_err) < np.linalg.norm(init_err) * 1e-2
 
 
+def test_j2_sim_reports_propagation_failure_status():
+    mee0 = keplerian_to_mee(KEP0_CHASER)
+    meet = keplerian_to_mee(KEP0_TARGET)
+    seq, clf, diag = propagate_discrete_guidance_j2(
+        _paper_iqlaw(),
+        mee0,
+        meet,
+        conv_tol=1e-6,
+        max_steps=1,
+        j2_enabled=False,
+        j2_max_steps=1,
+        propagate_target=False,
+    )
+    assert diag.steps_executed == 1
+    assert diag.propagation_status == "max_steps"
+    assert diag.n_propagations == 1
+    assert diag.total_solver_steps >= 1
+    assert diag.max_solver_steps == diag.total_solver_steps
+    assert np.isfinite(np.asarray(seq.impulse_vals)).all()
+    assert np.isfinite(np.asarray(clf)).all()
+
+
+def test_j2_sim_validates_adaptive_parameters():
+    mee0 = keplerian_to_mee(KEP0_CHASER)
+    meet = keplerian_to_mee(KEP0_TARGET)
+    guidance = _paper_iqlaw()
+    with pytest.raises(ValueError, match="j2_max_steps"):
+        propagate_discrete_guidance_j2(
+            guidance, mee0, meet, conv_tol=1e-6, j2_max_steps=0
+        )
+    with pytest.raises(ValueError, match="j2_rtol and j2_atol"):
+        propagate_discrete_guidance_j2(
+            guidance, mee0, meet, conv_tol=1e-6, j2_rtol=0.0
+        )
+    with pytest.raises(ValueError, match="j2_rtol and j2_atol"):
+        propagate_discrete_guidance_j2(
+            guidance, mee0, meet, conv_tol=1e-6, j2_atol=-1.0
+        )
+
+
+def test_j2_sim_impulses_match_rk4_guardrail():
+    """Paper IQLaw case agrees with P0.2 RK4 baseline guardrails."""
+    mee0 = keplerian_to_mee(KEP0_CHASER)
+    meet = keplerian_to_mee(KEP0_TARGET)
+    guidance = _paper_iqlaw()
+    guardrails = {
+        False: {
+            "n_impulses": 5,
+            "total_dv": 1811.17,
+            "tof_h": 3.348,
+            "impulse_dvs": [457.74, 554.84, 566.79, 212.97, 18.83],
+            "impulse_times_h": [0.5082, 1.2494, 2.0893, 2.8883, 3.3484],
+        },
+        True: {
+            "n_impulses": 6,
+            "total_dv": 1869.02,
+            "tof_h": 4.539,
+            "impulse_dvs": [456.33, 537.43, 554.10, 240.48, 58.78, 21.92],
+            "impulse_times_h": [0.5082, 1.2680, 2.0580, 2.8873, 3.7273, 4.5387],
+        },
+    }
+    for j2_enabled, ref in guardrails.items():
+        seq, clf, diag = propagate_discrete_guidance_j2(
+            guidance,
+            mee0,
+            meet,
+            conv_tol=1e-6,
+            max_steps=8,
+            j2_enabled=j2_enabled,
+            propagate_target=True,
+        )
+        assert diag.converged is True
+        assert diag.propagation_status == "ok"
+        assert len(seq) == ref["n_impulses"]
+        assert float(clf[-1]) <= 1e-6
+        dvs = np.asarray(seq.impulse_dvs, dtype=float)
+        times_h = np.asarray(seq.impulse_times, dtype=float) / 3600.0
+        # Guardrail log values are rounded to 0.01 m/s, 0.001 h (tof),
+        # and 0.0001 h (impulse epochs); compare within display rounding.
+        assert abs(float(np.sum(dvs)) - ref["total_dv"]) < 0.01
+        assert abs(float(diag.total_tof) / 3600.0 - ref["tof_h"]) < 1e-3
+        assert np.allclose(dvs, ref["impulse_dvs"], atol=0.01, rtol=0.0)
+        assert np.allclose(times_h, ref["impulse_times_h"], atol=1e-4, rtol=0.0)
+
+
 def test_j2_discrete_sim_script_smoke(tmp_path: Path):
     script = Path(__file__).resolve().parents[1] / "scripts" / "j2_discrete_sim.py"
     output = tmp_path / "j2_smoke.pdf"
@@ -602,8 +702,14 @@ def test_j2_discrete_sim_script_smoke(tmp_path: Path):
             str(script),
             "--max-steps",
             "1",
-            "--n-substeps",
-            "16",
+            "--j2-rtol",
+            "1e-7",
+            "--j2-atol",
+            "1e-7",
+            "--j2-max-steps",
+            "128",
+            "--j2-solver",
+            "Tsit5",
             "--output",
             str(output),
         ],

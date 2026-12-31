@@ -268,7 +268,7 @@ def propagate_state(
     ``state_type``. When ``cartesian_propagator`` is given, the state is
     converted to Cartesian, propagated by ``cartesian_propagator(dt, cart)``,
     and converted back to ``state_type``; this lets alternate dynamics (e.g.
-    J2 RK4) reuse the same conversion path.
+    J2 propagation) reuse the same conversion path.
 
     Parameters
     ----------

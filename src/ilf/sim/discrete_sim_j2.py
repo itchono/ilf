@@ -1,10 +1,10 @@
 """Discrete guidance simulator with two-body + J2 numerical propagation.
 
 This mirrors :mod:`ilf.sim.discrete_sim` (``pdg_jit``) but replaces the
-analytic two-body Lagrange propagation between impulses with a fixed-step
-pure-JAX RK4 integration of the Cartesian equations of motion including
-Earth's J2 oblateness perturbation. The original static-target simulator is
-left untouched.
+analytic two-body Lagrange propagation between impulses with adaptive
+diffrax integration of the Cartesian two-body + J2 equations of motion
+(:func:`ilf.j2.propagate_j2`, Tsit5 by default). The original static-target
+simulator is left untouched.
 
 Notes
 -----
@@ -25,12 +25,12 @@ import numpy as np
 import ilf.nondim as nd
 
 from ..guidance.framework import DiscreteGuidance
-from ..j2 import J2_EARTH, propagate_rk4_j2
+from ..j2 import J2_EARTH, STATUS_MAX_STEPS, propagate_j2, status_name
 from ..sequence import ImpulseSequence
 from ..states import (
     apply_impulse,
+    from_cartesian,
     nondimensionalize_state,
-    propagate_state,
     to_cartesian,
     to_mee,
 )
@@ -82,8 +82,27 @@ class J2Diagnostics:
         Whether J2 was enabled during propagation.
     propagate_target : bool
         Whether the target was propagated alongside the chaser.
-    n_substeps : int
-        Number of RK4 substeps per wait interval.
+    j2_solver : str
+        Diffrax solver name used for the J2 propagations.
+    j2_rtol : float
+        Relative tolerance of the adaptive propagation controller.
+    j2_atol : float
+        Absolute tolerance of the adaptive propagation controller.
+    j2_max_steps : int
+        Maximum solver steps allowed per propagation call.
+    propagation_status : str
+        Aggregate propagation status: ``"ok"`` when every executed
+        propagation succeeded (including ``dt_zero`` no-ops), otherwise the
+        most severe failure status (e.g. ``"max_steps"``, ``"nonfinite"``).
+    n_propagations : int
+        Number of ``propagate_j2`` calls performed (chaser plus propagated
+        target per executed step).
+    total_solver_steps : int
+        Sum of solver steps (accepted plus rejected) over all propagations.
+    max_solver_steps : int
+        Largest solver step count in any single propagation.
+    total_rejected_steps : int
+        Sum of rejected solver steps over all propagations.
     """
 
     impulse_times: np.ndarray
@@ -102,7 +121,15 @@ class J2Diagnostics:
     total_tof: float
     j2_enabled: bool
     propagate_target: bool
-    n_substeps: int
+    j2_solver: str
+    j2_rtol: float
+    j2_atol: float
+    j2_max_steps: int
+    propagation_status: str
+    n_propagations: int
+    total_solver_steps: int
+    max_solver_steps: int
+    total_rejected_steps: int
 
 
 def propagate_discrete_guidance_j2(
@@ -112,7 +139,10 @@ def propagate_discrete_guidance_j2(
     conv_tol: float,
     max_steps: int = 50,
     j2_enabled: bool = True,
-    n_substeps: int = 64,
+    j2_rtol: float = 1e-8,
+    j2_atol: float = 1e-8,
+    j2_max_steps: int = 4096,
+    j2_solver: str = "Tsit5",
     propagate_target: bool = True,
 ) -> tuple[ImpulseSequence, jax.Array, J2Diagnostics]:
     """
@@ -125,8 +155,8 @@ def propagate_discrete_guidance_j2(
     (or pure two-body when ``j2_enabled`` is false). Between impulses the wait
     is chosen by the guidance law using its existing two-body effectivity
     method; both chaser and (by default) target are then propagated over that
-    wait with fixed-step RK4, and the impulse is computed against the target
-    state at the impulse epoch.
+    wait with adaptive diffrax integration, and the impulse is computed
+    against the target state at the impulse epoch.
 
     The loop stops when the CLF at the start of a step is at most ``conv_tol``
     or after ``max_steps`` impulses, mirroring ``pdg_jit``.
@@ -146,9 +176,18 @@ def propagate_discrete_guidance_j2(
     j2_enabled : bool, optional
         Include J2 in chaser/target propagation when true; false propagates
         pure two-body motion. Default is True.
-    n_substeps : int, optional
-        Number of RK4 substeps per wait interval (static for JIT). Default is
-        64.
+    j2_rtol : float, optional
+        Relative tolerance of the adaptive J2 propagator (static for JIT).
+        Default is 1e-8.
+    j2_atol : float, optional
+        Absolute tolerance of the adaptive J2 propagator (static for JIT).
+        Default is 1e-8.
+    j2_max_steps : int, optional
+        Maximum solver steps per wait-interval propagation (static for JIT).
+        Default is 4096.
+    j2_solver : str, optional
+        Diffrax explicit Runge-Kutta solver name (static for JIT). Default is
+        ``"Tsit5"``.
     propagate_target : bool, optional
         Propagate the target passively alongside the chaser when true. When
         false the target state is held fixed (static-target behavior matching
@@ -162,8 +201,16 @@ def propagate_discrete_guidance_j2(
         CLF values of length ``len(sequence) + 1``: the initial CLF, followed
         by the post-impulse CLF for each executed step.
     J2Diagnostics
-        Per-impulse element, CLF, and timing diagnostics.
+        Per-impulse element, CLF, timing, and solver diagnostics.
     """
+    if max_steps < 1:
+        raise ValueError("max_steps must be >= 1")
+    if j2_max_steps < 1:
+        raise ValueError("j2_max_steps must be >= 1")
+    if j2_rtol <= 0.0 or j2_atol <= 0.0:
+        raise ValueError("j2_rtol and j2_atol must be > 0")
+
+    j2_coeff = J2_EARTH if j2_enabled else 0.0
     (
         r0,
         v0,
@@ -181,19 +228,39 @@ def propagate_discrete_guidance_j2(
         clf_before,
         initial_clf,
         final_clf,
+        step_status_codes,
+        step_n_propagations,
+        step_solver_steps,
+        step_max_solver_steps,
+        step_rejected_steps,
     ) = _j2_pdg_jit(
         guidance,
         initial_state,
         target_state,
         conv_tol,
         max_steps,
-        j2_enabled,
-        n_substeps,
+        j2_coeff,
+        j2_rtol,
+        j2_atol,
+        j2_max_steps,
+        j2_solver,
         propagate_target,
     )
 
     active_np = np.asarray(active, dtype=bool)
     n = int(np.count_nonzero(active_np))
+
+    active_codes = np.asarray(step_status_codes)[:n]
+    failure_codes = active_codes[active_codes >= STATUS_MAX_STEPS]
+    propagation_status = (
+        status_name(int(failure_codes.max())) if failure_codes.size else "ok"
+    )
+    n_propagations = int(np.sum(np.asarray(step_n_propagations)[:n]))
+    total_solver_steps = int(np.sum(np.asarray(step_solver_steps)[:n]))
+    max_solver_steps = (
+        int(np.max(np.asarray(step_max_solver_steps)[:n])) if n else 0
+    )
+    total_rejected_steps = int(np.sum(np.asarray(step_rejected_steps)[:n]))
 
     wait_times_np = np.asarray(wait_times_nd)[:n]
     impulse_times = np.cumsum(wait_times_np) * float(nd.TU)
@@ -223,7 +290,15 @@ def propagate_discrete_guidance_j2(
         total_tof=float(np.sum(wait_times_np) * float(nd.TU)),
         j2_enabled=bool(j2_enabled),
         propagate_target=bool(propagate_target),
-        n_substeps=int(n_substeps),
+        j2_solver=str(j2_solver),
+        j2_rtol=float(j2_rtol),
+        j2_atol=float(j2_atol),
+        j2_max_steps=int(j2_max_steps),
+        propagation_status=propagation_status,
+        n_propagations=n_propagations,
+        total_solver_steps=total_solver_steps,
+        max_solver_steps=max_solver_steps,
+        total_rejected_steps=total_rejected_steps,
     )
 
     sequence = ImpulseSequence(
@@ -240,8 +315,10 @@ def propagate_discrete_guidance_j2(
     static_argnames=(
         "conv_tol",
         "max_steps",
-        "j2_enabled",
-        "n_substeps",
+        "j2_rtol",
+        "j2_atol",
+        "j2_max_steps",
+        "j2_solver",
         "propagate_target",
     )
 )
@@ -251,27 +328,39 @@ def _j2_pdg_jit(
     target_state: jax.Array,
     conv_tol: float,
     max_steps: int,
-    j2_enabled: bool,
-    n_substeps: int,
+    j2_coeff: float,
+    j2_rtol: float,
+    j2_atol: float,
+    j2_max_steps: int,
+    j2_solver: str,
     propagate_target: bool,
 ) -> tuple:
     """
     JIT helper for :func:`propagate_discrete_guidance_j2`.
 
-    Returns fixed-length ``max_steps`` arrays; the wrapper trims by active
-    step flags.
+    ``j2_coeff`` is a traced scalar (so J2 on/off share one compiled loop);
+    the remaining configuration values are static. Returns fixed-length
+    ``max_steps`` arrays; the wrapper trims by active step flags.
     """
     assert not guidance._is_dimensional
     state_type = guidance.state_type
-    j2_coeff = J2_EARTH if j2_enabled else 0.0
 
     initial_state_nd = nondimensionalize_state(initial_state, state_type)
     target_state_nd = nondimensionalize_state(target_state, state_type)
 
-    def rk4_propagator(dt, cart_state):
-        return propagate_rk4_j2(
-            dt, cart_state, n_substeps=n_substeps, j2=j2_coeff, mu=1.0
+    def propagate_nd(dt, state_nd):
+        cart0 = to_cartesian(state_nd, state_type)
+        result = propagate_j2(
+            dt,
+            cart0,
+            j2=j2_coeff,
+            mu=1.0,
+            rtol=j2_rtol,
+            atol=j2_atol,
+            max_steps=j2_max_steps,
+            solver=j2_solver,
         )
+        return from_cartesian(result.state, state_type), result
 
     initial_clf = guidance.clf(initial_state_nd, target_state_nd)
 
@@ -284,21 +373,29 @@ def _j2_pdg_jit(
             state_c, target_c = inner_carry
             wait_time = guidance.calculate_wait(state_c, target_c)
 
-            maneuver_state = propagate_state(
-                wait_time,
-                state_c,
-                state_type,
-                cartesian_propagator=rk4_propagator,
-            )
+            maneuver_state, chaser_result = propagate_nd(wait_time, state_c)
             if propagate_target:
-                maneuver_target = propagate_state(
-                    wait_time,
-                    target_c,
-                    state_type,
-                    cartesian_propagator=rk4_propagator,
+                maneuver_target, target_result = propagate_nd(
+                    wait_time, target_c
+                )
+                step_status_code = jnp.maximum(
+                    chaser_result.status_code, target_result.status_code
+                )
+                n_prop = jnp.asarray(2, dtype=jnp.int32)
+                step_solver_steps = chaser_result.n_steps + target_result.n_steps
+                step_max_solver_steps = jnp.maximum(
+                    chaser_result.n_steps, target_result.n_steps
+                )
+                step_rejected = (
+                    chaser_result.n_rejected + target_result.n_rejected
                 )
             else:
                 maneuver_target = target_c
+                step_status_code = chaser_result.status_code
+                n_prop = jnp.asarray(1, dtype=jnp.int32)
+                step_solver_steps = chaser_result.n_steps
+                step_max_solver_steps = chaser_result.n_steps
+                step_rejected = chaser_result.n_rejected
 
             delta_v = guidance.calculate_impulse(maneuver_state, maneuver_target)
             new_state = apply_impulse(maneuver_state, delta_v, state_type)
@@ -313,11 +410,17 @@ def _j2_pdg_jit(
                 to_mee(new_state, state_type),
                 to_mee(maneuver_target, state_type),
                 curr_clf,
+                step_status_code,
+                n_prop,
+                step_solver_steps,
+                step_max_solver_steps,
+                step_rejected,
             )
             return (new_state, maneuver_target), outputs
 
         def noop_branch(inner_carry):
             zeros6 = jnp.zeros(6)
+            zero_i32 = jnp.asarray(0, dtype=jnp.int32)
             outputs = (
                 jnp.asarray(0.0),
                 jnp.zeros(3),
@@ -327,6 +430,11 @@ def _j2_pdg_jit(
                 zeros6,
                 tg_mee_before,
                 curr_clf,
+                zero_i32,
+                zero_i32,
+                zero_i32,
+                zero_i32,
+                zero_i32,
             )
             return inner_carry, outputs
 
@@ -348,6 +456,11 @@ def _j2_pdg_jit(
         ch_mee_post,
         tg_mee_imp,
         clf_before,
+        step_status_codes,
+        step_n_propagations,
+        step_solver_steps,
+        step_max_solver_steps,
+        step_rejected_steps,
     ) = scan_out
 
     final_state_nd, final_target_nd = final_carry
@@ -379,4 +492,9 @@ def _j2_pdg_jit(
         clf_before,
         initial_clf,
         final_clf,
+        step_status_codes,
+        step_n_propagations,
+        step_solver_steps,
+        step_max_solver_steps,
+        step_rejected_steps,
     )

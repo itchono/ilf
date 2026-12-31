@@ -1,10 +1,10 @@
 """J2-enabled discrete guidance demonstration on the paper test case.
 
 Runs IQLaw (or ICCM) on the paper test case from ``scripts/iqlaw.py`` twice:
-once with J2 disabled (pure two-body RK4 between impulses) and once with J2
-enabled. By default the target is propagated passively under the same dynamics
-so the chaser guidance law must track a J2-drifting target; use
-``--fixed-target`` to hold the target elements fixed instead.
+once with J2 disabled (pure two-body adaptive propagation between impulses)
+and once with J2 enabled. By default the target is propagated passively under
+the same dynamics so the chaser guidance law must track a J2-drifting target;
+use ``--fixed-target`` to hold the target elements fixed instead.
 
 The script prints per-case and comparison metrics (total delta-v, time of
 flight, impulse count, final CLF, relative MEE element errors, and target J2
@@ -40,8 +40,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
         description=(
-            "Run IQLaw/ICCM discrete guidance with two-body+J2 RK4 propagation "
-            "on the paper test case and compare J2 on vs off."
+            "Run IQLaw/ICCM discrete guidance with two-body+J2 adaptive "
+            "propagation on the paper test case and compare J2 on vs off."
         )
     )
     parser.add_argument(
@@ -69,10 +69,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="CLF convergence tolerance. Default: 1e-6.",
     )
     parser.add_argument(
-        "--n-substeps",
+        "--j2-rtol",
+        type=float,
+        default=1e-8,
+        help="Relative tolerance of the adaptive J2 propagator. Default: 1e-8.",
+    )
+    parser.add_argument(
+        "--j2-atol",
+        type=float,
+        default=1e-8,
+        help="Absolute tolerance of the adaptive J2 propagator. Default: 1e-8.",
+    )
+    parser.add_argument(
+        "--j2-max-steps",
         type=int,
-        default=64,
-        help="RK4 substeps per wait interval. Default: 64.",
+        default=4096,
+        help="Maximum solver steps per J2 propagation. Default: 4096.",
+    )
+    parser.add_argument(
+        "--j2-solver",
+        choices=("Tsit5", "Dopri5", "Dopri8", "Bosh3"),
+        default="Tsit5",
+        help="Diffrax solver for J2 propagation. Default: Tsit5.",
     )
     parser.add_argument(
         "--fixed-target",
@@ -91,8 +109,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.max_steps < 1:
         parser.error("--max-steps must be >= 1")
-    if args.n_substeps < 1:
-        parser.error("--n-substeps must be >= 1")
+    if args.j2_max_steps < 1:
+        parser.error("--j2-max-steps must be >= 1")
+    if args.j2_rtol <= 0.0 or args.j2_atol <= 0.0:
+        parser.error("--j2-rtol and --j2-atol must be > 0")
     return args
 
 
@@ -136,7 +156,10 @@ def run_case(
     j2_enabled: bool,
     conv_tol: float,
     max_steps: int,
-    n_substeps: int,
+    j2_rtol: float,
+    j2_atol: float,
+    j2_max_steps: int,
+    j2_solver: str,
     propagate_target: bool,
 ) -> dict:
     """Run one J2 on/off case and compute summary metrics."""
@@ -147,7 +170,10 @@ def run_case(
         conv_tol=conv_tol,
         max_steps=max_steps,
         j2_enabled=j2_enabled,
-        n_substeps=n_substeps,
+        j2_rtol=j2_rtol,
+        j2_atol=j2_atol,
+        j2_max_steps=j2_max_steps,
+        j2_solver=j2_solver,
         propagate_target=propagate_target,
     )
 
@@ -415,7 +441,9 @@ def plot_results(
         axes_flat[idx].set_xlabel("Time (h)")
 
     target_note = "moving target" if on_diag.propagate_target else "fixed target"
-    fig.suptitle(f"{law.upper()} with two-body+J2 RK4 propagation ({target_note})")
+    fig.suptitle(
+        f"{law.upper()} with two-body+J2 adaptive propagation ({target_note})"
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -489,7 +517,10 @@ def main(argv: list[str] | None = None) -> None:
             j2_enabled=j2_enabled,
             conv_tol=args.conv_tol,
             max_steps=args.max_steps,
-            n_substeps=args.n_substeps,
+            j2_rtol=args.j2_rtol,
+            j2_atol=args.j2_atol,
+            j2_max_steps=args.j2_max_steps,
+            j2_solver=args.j2_solver,
             propagate_target=not args.fixed_target,
         )
     plot_results(results, args.output, law=args.law, conv_tol=args.conv_tol)
