@@ -7,14 +7,13 @@ import jax.numpy as jnp
 from matplotlib import pyplot as plt
 
 from ..converters import (
-    keplerian_to_cartesian,
-    mee_to_cartesian,
     mee_to_keplerian,
     rot_inertial_lvlh,
     rot_lvlh_inertial,
 )
 from ..gve import gve_kep, gve_mee
 from ..orbit import propagate_lagrange_cart, sma_from_state, time_since_periapsis
+from ..states import to_cartesian
 from ..utils.min_scalar import minimize_scalar_bounded
 
 
@@ -351,16 +350,11 @@ class DiscreteGuidance(ContinuousGuidance):
         if self.state_type == "cartesian":
             # impulse is already in inertial frame
             return impulse
-        else:
-            # rotate from LVLH frame (GVE) to inertial frame (dynamics)
-            cart_state = (
-                mee_to_cartesian(state, mu=1.0)
-                if self.state_type == "mee"
-                else keplerian_to_cartesian(state, mu=1.0)
-            )
 
-            C_IO = rot_inertial_lvlh(cart_state)
-            return C_IO @ impulse
+        # rotate from LVLH frame (GVE) to inertial frame (dynamics)
+        cart_state = to_cartesian(state, self.state_type)
+        C_IO = rot_inertial_lvlh(cart_state)
+        return C_IO @ impulse
 
     def calculate_wait(self, state: jax.Array, target: jax.Array) -> float:
         """

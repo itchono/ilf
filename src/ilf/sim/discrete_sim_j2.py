@@ -24,16 +24,16 @@ import numpy as np
 
 import ilf.nondim as nd
 
-from ..converters import (
-    cartesian_to_keplerian,
-    cartesian_to_mee,
-    keplerian_to_cartesian,
-    keplerian_to_mee,
-    mee_to_cartesian,
-)
 from ..guidance.framework import DiscreteGuidance
 from ..j2 import J2_EARTH, propagate_rk4_j2
 from ..sequence import ImpulseSequence
+from ..states import (
+    apply_impulse,
+    nondimensionalize_state,
+    propagate_state,
+    to_cartesian,
+    to_mee,
+)
 
 
 @dataclass
@@ -103,65 +103,6 @@ class J2Diagnostics:
     j2_enabled: bool
     propagate_target: bool
     n_substeps: int
-
-
-def _to_mee(state: jax.Array, state_type: str) -> jax.Array:
-    """Convert a canonical state to nondimensional MEE."""
-    if state_type == "cartesian":
-        return cartesian_to_mee(state, 1.0)
-    if state_type == "kep":
-        return keplerian_to_mee(state)
-    return state
-
-
-def _to_cartesian(state: jax.Array, state_type: str) -> jax.Array:
-    """Convert a canonical state to canonical Cartesian state."""
-    if state_type == "cartesian":
-        return state
-    if state_type == "kep":
-        return keplerian_to_cartesian(state, 1.0)
-    return mee_to_cartesian(state, 1.0)
-
-
-def _from_cartesian(cart: jax.Array, state_type: str) -> jax.Array:
-    """Convert a canonical Cartesian state to the guidance state type."""
-    if state_type == "cartesian":
-        return cart
-    if state_type == "kep":
-        return cartesian_to_keplerian(cart, 1.0)
-    return cartesian_to_mee(cart, 1.0)
-
-
-def _propagate_state(
-    dt: float,
-    state: jax.Array,
-    state_type: str,
-    n_substeps: int,
-    j2_coeff: float,
-) -> jax.Array:
-    """Propagate a canonical state by ``dt`` under two-body + J2 (RK4)."""
-    cart0 = _to_cartesian(state, state_type)
-    cart_final = propagate_rk4_j2(
-        dt, cart0, n_substeps=n_substeps, j2=j2_coeff, mu=1.0
-    )
-    return _from_cartesian(cart_final, state_type)
-
-
-def _apply_impulse(
-    state: jax.Array, delta_v: jax.Array, state_type: str
-) -> jax.Array:
-    """Apply an inertial canonical delta-v to a canonical state."""
-    if state_type == "cartesian":
-        return state.at[3:6].add(delta_v)
-
-    if state_type == "kep":
-        cart_state = keplerian_to_cartesian(state, 1.0)
-        new_cart = cart_state.at[3:6].add(delta_v)
-        return cartesian_to_keplerian(new_cart, 1.0)
-
-    cart_state = mee_to_cartesian(state, 1.0)
-    new_cart = cart_state.at[3:6].add(delta_v)
-    return cartesian_to_mee(new_cart, 1.0)
 
 
 def propagate_discrete_guidance_j2(
@@ -324,36 +265,43 @@ def _j2_pdg_jit(
     state_type = guidance.state_type
     j2_coeff = J2_EARTH if j2_enabled else 0.0
 
-    if state_type == "cartesian":
-        initial_state_nd = nd.nondimensionalize_cartesian(initial_state)
-        target_state_nd = nd.nondimensionalize_cartesian(target_state)
-    else:
-        initial_state_nd = nd.nondimensionalize_elements(initial_state)
-        target_state_nd = nd.nondimensionalize_elements(target_state)
+    initial_state_nd = nondimensionalize_state(initial_state, state_type)
+    target_state_nd = nondimensionalize_state(target_state, state_type)
+
+    def rk4_propagator(dt, cart_state):
+        return propagate_rk4_j2(
+            dt, cart_state, n_substeps=n_substeps, j2=j2_coeff, mu=1.0
+        )
 
     initial_clf = guidance.clf(initial_state_nd, target_state_nd)
 
     def scan_body(carry, _):
         state_nd, target_nd = carry
         curr_clf = guidance.clf(state_nd, target_nd)
-        tg_mee_before = _to_mee(target_nd, state_type)
+        tg_mee_before = to_mee(target_nd, state_type)
 
         def op_branch(inner_carry):
             state_c, target_c = inner_carry
             wait_time = guidance.calculate_wait(state_c, target_c)
 
-            maneuver_state = _propagate_state(
-                wait_time, state_c, state_type, n_substeps, j2_coeff
+            maneuver_state = propagate_state(
+                wait_time,
+                state_c,
+                state_type,
+                cartesian_propagator=rk4_propagator,
             )
             if propagate_target:
-                maneuver_target = _propagate_state(
-                    wait_time, target_c, state_type, n_substeps, j2_coeff
+                maneuver_target = propagate_state(
+                    wait_time,
+                    target_c,
+                    state_type,
+                    cartesian_propagator=rk4_propagator,
                 )
             else:
                 maneuver_target = target_c
 
             delta_v = guidance.calculate_impulse(maneuver_state, maneuver_target)
-            new_state = _apply_impulse(maneuver_state, delta_v, state_type)
+            new_state = apply_impulse(maneuver_state, delta_v, state_type)
             clf_value = guidance.clf(new_state, maneuver_target)
 
             outputs = (
@@ -361,9 +309,9 @@ def _j2_pdg_jit(
                 delta_v,
                 clf_value,
                 jnp.asarray(True),
-                _to_mee(maneuver_state, state_type),
-                _to_mee(new_state, state_type),
-                _to_mee(maneuver_target, state_type),
+                to_mee(maneuver_state, state_type),
+                to_mee(new_state, state_type),
+                to_mee(maneuver_target, state_type),
                 curr_clf,
             )
             return (new_state, maneuver_target), outputs
@@ -405,22 +353,14 @@ def _j2_pdg_jit(
     final_state_nd, final_target_nd = final_carry
     final_clf = guidance.clf(final_state_nd, final_target_nd)
 
-    ch_mee_initial = _to_mee(initial_state_nd, state_type)
-    tg_mee_initial = _to_mee(target_state_nd, state_type)
-    ch_mee_final = _to_mee(final_state_nd, state_type)
-    tg_mee_final = _to_mee(final_target_nd, state_type)
+    ch_mee_initial = to_mee(initial_state_nd, state_type)
+    tg_mee_initial = to_mee(target_state_nd, state_type)
+    ch_mee_final = to_mee(final_state_nd, state_type)
+    tg_mee_final = to_mee(final_target_nd, state_type)
 
-    if state_type == "cartesian":
-        r0 = initial_state[:3]
-        v0 = initial_state[3:6]
-    elif state_type == "kep":
-        cart0 = keplerian_to_cartesian(initial_state, nd.MU_EARTH)
-        r0 = cart0[:3]
-        v0 = cart0[3:6]
-    else:
-        cart0 = mee_to_cartesian(initial_state, nd.MU_EARTH)
-        r0 = cart0[:3]
-        v0 = cart0[3:6]
+    cart0 = to_cartesian(initial_state, state_type, mu=nd.MU_EARTH)
+    r0 = cart0[:3]
+    v0 = cart0[3:6]
 
     return (
         r0,

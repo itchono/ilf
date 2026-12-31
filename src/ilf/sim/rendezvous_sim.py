@@ -14,22 +14,17 @@ import numpy as np
 
 import ilf.nondim as nd
 
-from ..converters import (
-    cartesian_to_keplerian,
-    cartesian_to_mee,
-    keplerian_to_cartesian,
-    keplerian_to_mee,
-    mee_to_cartesian,
-    mee_to_keplerian,
-)
 from ..guidance.framework import DiscreteGuidance
 from ..guidance.phasing import augment_target_naasz, delta_angle
-from ..orbit import (
-    propagate_lagrange_cart,
-    propagate_lagrange_kep,
-    propagate_lagrange_mee,
-)
 from ..sequence import ImpulseSequence
+from ..states import (
+    apply_impulse,
+    from_mee,
+    nondimensionalize_state,
+    propagate_state,
+    to_cartesian,
+    to_mee,
+)
 
 
 @dataclass
@@ -96,61 +91,6 @@ class RendezvousDiagnostics:
     final_clf: float
     converged: bool
     steps_executed: int
-
-
-def _to_mee(state: jax.Array, state_type: str) -> jax.Array:
-    """Convert a canonical state to nondimensional MEE."""
-    if state_type == "cartesian":
-        return cartesian_to_mee(state, 1.0)
-    if state_type == "kep":
-        return keplerian_to_mee(state)
-    return state
-
-
-def _from_mee(mee: jax.Array, state_type: str) -> jax.Array:
-    """Convert a nondimensional MEE state to the guidance state type."""
-    if state_type == "mee":
-        return mee
-    if state_type == "kep":
-        return mee_to_keplerian(mee)
-    return mee_to_cartesian(mee, 1.0)
-
-
-def _to_cartesian(state: jax.Array, state_type: str) -> jax.Array:
-    """Convert a canonical state to canonical Cartesian state."""
-    if state_type == "cartesian":
-        return state
-    if state_type == "kep":
-        return keplerian_to_cartesian(state, 1.0)
-    return mee_to_cartesian(state, 1.0)
-
-
-def _propagate_state(
-    dt: float, state: jax.Array, state_type: str
-) -> jax.Array:
-    """Propagate a canonical state by ``dt`` canonical time units."""
-    if state_type == "cartesian":
-        return propagate_lagrange_cart(dt, state)
-    if state_type == "kep":
-        return propagate_lagrange_kep(dt, state)
-    return propagate_lagrange_mee(dt, state)
-
-
-def _apply_impulse(
-    state: jax.Array, delta_v: jax.Array, state_type: str
-) -> jax.Array:
-    """Apply an inertial canonical delta-v to a canonical state."""
-    if state_type == "cartesian":
-        return state.at[3:6].add(delta_v)
-
-    if state_type == "kep":
-        cart_state = keplerian_to_cartesian(state, 1.0)
-        new_cart = cart_state.at[3:6].add(delta_v)
-        return cartesian_to_keplerian(new_cart, 1.0)
-
-    cart_state = mee_to_cartesian(state, 1.0)
-    new_cart = cart_state.at[3:6].add(delta_v)
-    return cartesian_to_mee(new_cart, 1.0)
 
 
 def propagate_discrete_guidance_rendezvous(
@@ -296,24 +236,20 @@ def _rendezvous_jit(
     assert not guidance._is_dimensional
     state_type = guidance.state_type
 
-    if state_type == "cartesian":
-        initial_state_nd = nd.nondimensionalize_cartesian(initial_state)
-        target_state_nd = nd.nondimensionalize_cartesian(target_state)
-    else:
-        initial_state_nd = nd.nondimensionalize_elements(initial_state)
-        target_state_nd = nd.nondimensionalize_elements(target_state)
+    initial_state_nd = nondimensionalize_state(initial_state, state_type)
+    target_state_nd = nondimensionalize_state(target_state, state_type)
 
     initial_clf_actual = guidance.clf(initial_state_nd, target_state_nd)
 
     def scan_body(carry, _):
         state_nd, target_nd, _elapsed_nd = carry
 
-        ch_mee_before = _to_mee(state_nd, state_type)
-        tg_mee_before = _to_mee(target_nd, state_type)
+        ch_mee_before = to_mee(state_nd, state_type)
+        tg_mee_before = to_mee(target_nd, state_type)
         aug_mee_before = augment_target_naasz(
             ch_mee_before, tg_mee_before, phasing_k
         )
-        aug_target_state = _from_mee(aug_mee_before, state_type)
+        aug_target_state = from_mee(aug_mee_before, state_type)
         step_target = jnp.where(phasing_k > 0.0, aug_target_state, target_nd)
         step_target_mee = jnp.where(
             phasing_k > 0.0, aug_mee_before, tg_mee_before
@@ -326,19 +262,19 @@ def _rendezvous_jit(
             state_c, target_c, elapsed_c = inner_carry
             wait_time = guidance.calculate_wait(state_c, step_target)
 
-            maneuver_state = _propagate_state(wait_time, state_c, state_type)
-            maneuver_target = _propagate_state(wait_time, target_c, state_type)
+            maneuver_state = propagate_state(wait_time, state_c, state_type)
+            maneuver_target = propagate_state(wait_time, target_c, state_type)
 
             delta_v = guidance.calculate_impulse(maneuver_state, step_target)
-            new_state = _apply_impulse(maneuver_state, delta_v, state_type)
+            new_state = apply_impulse(maneuver_state, delta_v, state_type)
             clf_value = guidance.clf(new_state, step_target)
             new_elapsed = elapsed_c + wait_time
 
-            ch_mee_imp = _to_mee(maneuver_state, state_type)
-            tg_mee_imp = _to_mee(maneuver_target, state_type)
+            ch_mee_imp = to_mee(maneuver_state, state_type)
+            tg_mee_imp = to_mee(maneuver_target, state_type)
             phase_imp = delta_angle(ch_mee_imp[5], tg_mee_imp[5])
-            ch_cart_imp = _to_cartesian(maneuver_state, state_type)
-            tg_cart_imp = _to_cartesian(maneuver_target, state_type)
+            ch_cart_imp = to_cartesian(maneuver_state, state_type)
+            tg_cart_imp = to_cartesian(maneuver_target, state_type)
             sep_nd = jnp.linalg.norm(ch_cart_imp[:3] - tg_cart_imp[:3])
 
             outputs = (
@@ -403,28 +339,20 @@ def _rendezvous_jit(
     ) = scan_out
 
     final_state_nd, final_target_nd, _ = final_carry
-    final_ch_mee = _to_mee(final_state_nd, state_type)
-    final_tg_mee = _to_mee(final_target_nd, state_type)
+    final_ch_mee = to_mee(final_state_nd, state_type)
+    final_tg_mee = to_mee(final_target_nd, state_type)
     final_aug_mee = augment_target_naasz(
         final_ch_mee, final_tg_mee, phasing_k
     )
-    final_aug_state = _from_mee(final_aug_mee, state_type)
+    final_aug_state = from_mee(final_aug_mee, state_type)
     final_target_state = jnp.where(
         phasing_k > 0.0, final_aug_state, final_target_nd
     )
     final_clf = guidance.clf(final_state_nd, final_target_state)
 
-    if state_type == "cartesian":
-        r0 = initial_state[:3]
-        v0 = initial_state[3:6]
-    elif state_type == "kep":
-        cart0 = keplerian_to_cartesian(initial_state, nd.MU_EARTH)
-        r0 = cart0[:3]
-        v0 = cart0[3:6]
-    else:
-        cart0 = mee_to_cartesian(initial_state, nd.MU_EARTH)
-        r0 = cart0[:3]
-        v0 = cart0[3:6]
+    cart0 = to_cartesian(initial_state, state_type, mu=nd.MU_EARTH)
+    r0 = cart0[:3]
+    v0 = cart0[3:6]
 
     return (
         r0,
