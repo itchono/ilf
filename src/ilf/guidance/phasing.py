@@ -2,8 +2,8 @@
 
 Functions in this module assume canonical nondimensional units (``mu = 1``,
 lengths in LU, times in TU) unless noted. The Naasz target-SMA augmentation
-follows the 2026-11-17 slides and the legacy ``miro`` ``aug_tg_for_phasing``
-helper, with an explicit guard for the non-positive-base regime.
+follows the legacy ``miro`` ``aug_tg_for_phasing`` helper, with an explicit
+guard for the non-positive-base regime.
 """
 
 import jax
@@ -79,7 +79,7 @@ def naasz_target_sma(
     phase_diff : float or jax.Array
         Wrapped true-longitude difference ``L_chaser - L_target`` (rad).
     k : float
-        Phasing gain (dimensionless in canonical units; slides use 0.005).
+        Phasing gain (dimensionless in canonical units; e.g. 0.005).
     min_base_fraction : float, optional
         Floor on the base term as a fraction of ``target_sma ** (-3/2)``.
         Default is 0.5, which bounds ``a* <= a_t * 2**(2/3)``.
@@ -122,7 +122,7 @@ def augment_target_naasz(
         Target modified equinoctial elements ``[a, f, g, h, k, L]`` in
         canonical units.
     k : float
-        Phasing gain (dimensionless in canonical units; slides use 0.005).
+        Phasing gain (dimensionless in canonical units; e.g. 0.005).
     min_base_fraction : float, optional
         Passed to :func:`naasz_target_sma`.
 
