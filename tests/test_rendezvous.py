@@ -6,7 +6,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from ilf.converters import keplerian_to_mee, mee_to_cartesian
+from ilf.converters import (
+    cartesian_to_keplerian,
+    keplerian_to_cartesian,
+    keplerian_to_mee,
+    mee_to_cartesian,
+)
 from ilf.guidance import IQLaw
 from ilf.guidance.phasing import (
     augment_target_naasz,
@@ -14,14 +19,24 @@ from ilf.guidance.phasing import (
     naasz_target_sma,
     wrap_to_pi,
 )
+from ilf.j2 import (
+    J2_EARTH,
+    R_BODY_ND,
+    kep_secular_j2,
+    predict_target_state_secular_j2,
+)
 from ilf.lambert import solve_lambert
-from ilf.maneuvers import apply_lambert_terminal, plan_lambert_rendezvous
-from ilf.nondim import MU_EARTH
-from ilf.orbit import propagate_lagrange_dim
+from ilf.maneuvers import (
+    apply_lambert_terminal,
+    plan_lambert_rendezvous,
+)
+from ilf.nondim import LU, MU_EARTH, TU
+from ilf.orbit import propagate_lagrange_cart, propagate_lagrange_dim
 from ilf.rendezvous import (
     RendezvousConfig,
     RendezvousResult,
     assemble_stage,
+    evaluate_j2_terminal_rendezvous,
     plan_terminal_stage,
     run_rendezvous,
 )
@@ -496,3 +511,302 @@ def test_iqlaw_rendezvous_script_smoke(tmp_path: Path):
         assert path.stat().st_size > 0
         if suffix.endswith(".pdf"):
             assert path.read_bytes().startswith(b"%PDF-")
+
+
+def _canonical_circular_states(
+    radius: float = 1.1, phase: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return canonical position and velocity on a circular equatorial orbit."""
+    speed = np.sqrt(1.0 / radius)
+    r = radius * np.array([np.cos(phase), np.sin(phase), 0.0])
+    v = speed * np.array([-np.sin(phase), np.cos(phase), 0.0])
+    return r, v
+
+
+def test_predict_target_state_secular_j2_zero_j2_matches_two_body():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = np.asarray(keplerian_to_cartesian(kep0, 1.0))
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+    tof = 1.5 * period
+    pred = predict_target_state_secular_j2(cart0, tof, j2=0.0)
+    ref = np.asarray(propagate_lagrange_cart(tof, cart0))
+    assert np.linalg.norm(pred - ref) / np.linalg.norm(ref) < 1e-7
+
+    pred_dm = predict_target_state_secular_j2(
+        cart0, tof, j2=0.0, include_mean_motion_j2=True
+    )
+    assert np.allclose(pred_dm, pred, rtol=1e-12, atol=1e-12)
+
+    # Circular equatorial edge state also matches two-body propagation.
+    kep_c = np.array([1.05, 0.0, 0.3, 0.2, 0.0, 4.0])
+    cart_c = np.asarray(keplerian_to_cartesian(kep_c, 1.0))
+    tof_c = 0.75 * period
+    pred_c = predict_target_state_secular_j2(cart_c, tof_c, j2=0.0)
+    ref_c = np.asarray(propagate_lagrange_cart(tof_c, cart_c))
+    assert np.linalg.norm(pred_c - ref_c) / np.linalg.norm(ref_c) < 1e-7
+
+
+def test_predict_target_state_secular_j2_rates_and_mean_motion_flag():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0 = np.asarray(keplerian_to_cartesian(kep0, 1.0))
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+    tof = 2.0 * period
+    pred, diag = predict_target_state_secular_j2(
+        cart0, tof, j2=J2_EARTH, return_diagnostics=True
+    )
+    rates_ref = np.asarray(kep_secular_j2(kep0, j2=J2_EARTH))
+    assert diag["d_raan"] == pytest.approx(rates_ref[3], rel=1e-12)
+    assert diag["d_argp"] == pytest.approx(rates_ref[4], rel=1e-12)
+
+    a, e, inc, raan, argp, _nu = kep0
+    expected_raan = (raan + rates_ref[3] * tof + np.pi) % (2.0 * np.pi) - np.pi
+    expected_argp = (argp + rates_ref[4] * tof + np.pi) % (2.0 * np.pi) - np.pi
+    assert diag["final_kep"][3] == pytest.approx(expected_raan, abs=1e-12)
+    assert diag["final_kep"][4] == pytest.approx(expected_argp, abs=1e-12)
+    assert np.allclose(
+        np.asarray(cartesian_to_keplerian(pred, 1.0)),
+        diag["final_kep"],
+        atol=1e-10,
+    )
+
+    n = np.sqrt(1.0 / a**3)
+    p = a * (1.0 - e**2)
+    expected_dm = (
+        0.75
+        * n
+        * J2_EARTH
+        * (R_BODY_ND / p) ** 2
+        * np.sqrt(1.0 - e**2)
+        * (3.0 * np.cos(inc) ** 2 - 1.0)
+    )
+    assert diag["d_mean_motion_j2"] == pytest.approx(expected_dm, rel=1e-12)
+    assert diag["mean_motion_effective"] == pytest.approx(n)
+
+    pred_dm, diag_dm = predict_target_state_secular_j2(
+        cart0,
+        tof,
+        j2=J2_EARTH,
+        include_mean_motion_j2=True,
+        return_diagnostics=True,
+    )
+    assert diag_dm["mean_motion_effective"] == pytest.approx(
+        n + expected_dm, rel=1e-12
+    )
+    assert not np.allclose(pred_dm, pred, rtol=0.0, atol=1e-6)
+
+    ref = np.asarray(propagate_lagrange_cart(tof, cart0))
+    assert not np.allclose(pred, ref, rtol=0.0, atol=1e-3)
+
+
+def test_evaluate_j2_terminal_rendezvous_matched_and_lambert():
+    radius = 1.1
+    period = 2.0 * np.pi * np.sqrt(radius**3)
+    r_c, v_c = _canonical_circular_states(radius, 0.0)
+    r_t, v_t = _canonical_circular_states(radius, np.deg2rad(30.0))
+    chaser_state = np.concatenate([r_c, v_c])
+    target_state = np.concatenate([r_t, v_t])
+
+    # Zero impulses on the same orbit: both bodies follow identical dynamics.
+    matched = evaluate_j2_terminal_rendezvous(
+        chaser_state,
+        chaser_state,
+        np.zeros(3),
+        np.zeros(3),
+        0.5 * period,
+        j2=0.0,
+    )
+    assert matched.success is True
+    assert matched.status == "ok"
+    assert matched.final_separation < 1e-6
+    assert matched.final_velocity_error < 1e-6
+    assert abs(matched.final_phase_diff) < 1e-6
+    assert matched.target_prediction_error_pos < 1e-6
+    assert matched.chaser_j2_deviation_pos < 1e-6
+    assert matched.lambert_position_residual < 1e-6
+
+    matched_j2 = evaluate_j2_terminal_rendezvous(
+        chaser_state,
+        chaser_state,
+        np.zeros(3),
+        np.zeros(3),
+        period,
+        j2=J2_EARTH,
+    )
+    assert matched_j2.success is True
+    assert matched_j2.final_separation < 1e-6
+    assert matched_j2.final_velocity_error < 1e-6
+    assert matched_j2.target_prediction_error_pos > 1e-5
+    assert matched_j2.chaser_j2_deviation_pos > 1e-5
+    assert matched_j2.chaser_j2_deviation_pos == pytest.approx(
+        matched_j2.target_prediction_error_pos, rel=1e-6
+    )
+
+    # Known Lambert transfer on a phase-separated circular orbit.
+    tof = 2.0 * period
+    plan = plan_lambert_rendezvous(
+        r_c,
+        v_c,
+        r_t,
+        v_t,
+        tof,
+        mu=1.0,
+        revs_candidates=(1, 2),
+        is_low_paths=(True, False),
+    )
+    e_two_body = evaluate_j2_terminal_rendezvous(
+        chaser_state,
+        target_state,
+        plan.dv1,
+        plan.dv2,
+        tof,
+        plan=plan,
+        j2=0.0,
+    )
+    assert e_two_body.success is True
+    assert e_two_body.final_separation < 1e-6
+    assert e_two_body.final_velocity_error < 1e-6
+    assert abs(e_two_body.final_phase_diff) < 1e-6
+    assert e_two_body.lambert_position_residual == pytest.approx(
+        plan.position_residual
+    )
+    assert e_two_body.lambert_velocity_residual == pytest.approx(
+        plan.velocity_residual
+    )
+    assert e_two_body.lambert_final_velocity_match_residual == pytest.approx(
+        plan.final_velocity_match_residual
+    )
+
+    e_j2 = evaluate_j2_terminal_rendezvous(
+        chaser_state,
+        target_state,
+        plan.dv1,
+        plan.dv2,
+        tof,
+        plan=plan,
+        j2=J2_EARTH,
+    )
+    assert e_j2.success is True
+    assert e_j2.status == "ok"
+    assert e_j2.final_separation > 1e-5
+    assert e_j2.final_velocity_error > 1e-5
+    assert e_j2.target_prediction_error_pos > 1e-4
+    assert e_j2.chaser_j2_deviation_pos > 1e-4
+    assert e_j2.chaser_n_steps > 0
+    assert e_j2.target_n_steps > 0
+
+    secular_predicted = predict_target_state_secular_j2(
+        target_state, tof, j2=J2_EARTH
+    )
+    e_secular = evaluate_j2_terminal_rendezvous(
+        chaser_state,
+        target_state,
+        plan.dv1,
+        plan.dv2,
+        tof,
+        target_final_predicted=secular_predicted,
+        plan=plan,
+        j2=J2_EARTH,
+    )
+    assert e_secular.target_prediction_error_pos < e_j2.target_prediction_error_pos
+    assert e_secular.final_separation == pytest.approx(
+        e_j2.final_separation, rel=1e-12
+    )
+
+
+def test_evaluate_j2_terminal_rendezvous_failure_and_si_units():
+    radius = 1.1
+    period = 2.0 * np.pi * np.sqrt(radius**3)
+    r_c, v_c = _canonical_circular_states(radius, 0.0)
+    r_t, v_t = _canonical_circular_states(radius, np.deg2rad(30.0))
+    chaser_state = np.concatenate([r_c, v_c])
+    target_state = np.concatenate([r_t, v_t])
+    tof = 2.0 * period
+    plan = plan_lambert_rendezvous(
+        r_c,
+        v_c,
+        r_t,
+        v_t,
+        tof,
+        mu=1.0,
+        revs_candidates=(1, 2),
+        is_low_paths=(True, False),
+    )
+
+    failed = evaluate_j2_terminal_rendezvous(
+        chaser_state,
+        target_state,
+        plan.dv1,
+        plan.dv2,
+        tof,
+        plan=plan,
+        j2=J2_EARTH,
+        max_steps=1,
+    )
+    assert failed.success is False
+    assert failed.status == "max_steps"
+    assert failed.propagation_status == "max_steps"
+    assert np.isnan(failed.final_separation)
+    assert np.isnan(failed.target_prediction_error_pos)
+    assert np.isnan(failed.chaser_j2_deviation_pos)
+    assert failed.chaser_final is None
+    assert failed.target_final is None
+    assert failed.chaser_n_steps >= 1
+    assert failed.target_n_steps >= 1
+
+    canonical = evaluate_j2_terminal_rendezvous(
+        chaser_state,
+        target_state,
+        plan.dv1,
+        plan.dv2,
+        tof,
+        plan=plan,
+        j2=J2_EARTH,
+    )
+    chaser_si = chaser_state.copy()
+    chaser_si[:3] *= LU
+    chaser_si[3:] *= LU / TU
+    target_si = target_state.copy()
+    target_si[:3] *= LU
+    target_si[3:] *= LU / TU
+    dv1_si = plan.dv1 * LU / TU
+    dv2_si = plan.dv2 * LU / TU
+    si = evaluate_j2_terminal_rendezvous(
+        chaser_si,
+        target_si,
+        dv1_si,
+        dv2_si,
+        tof * TU,
+        plan=plan,
+        j2=J2_EARTH,
+        units="si",
+    )
+    assert si.success is True
+    assert si.units == "si"
+    assert si.tof == pytest.approx(tof * TU)
+    assert si.final_separation / LU == pytest.approx(
+        canonical.final_separation, rel=1e-6
+    )
+    assert si.final_velocity_error / (LU / TU) == pytest.approx(
+        canonical.final_velocity_error, rel=1e-6
+    )
+    assert si.target_prediction_error_pos / LU == pytest.approx(
+        canonical.target_prediction_error_pos, rel=1e-6
+    )
+    assert si.chaser_j2_deviation_pos / LU == pytest.approx(
+        canonical.chaser_j2_deviation_pos, rel=1e-6
+    )
+    assert si.final_phase_diff == pytest.approx(
+        canonical.final_phase_diff, abs=1e-9
+    )
+
+    with pytest.raises(ValueError, match="mu=1.0"):
+        evaluate_j2_terminal_rendezvous(
+            chaser_si,
+            target_si,
+            dv1_si,
+            dv2_si,
+            tof * TU,
+            j2=J2_EARTH,
+            units="si",
+            mu=2.0,
+        )

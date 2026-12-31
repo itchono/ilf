@@ -23,16 +23,31 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 
+from .converters import cartesian_to_mee
 from .guidance import IQLaw
 from .guidance.framework import DiscreteGuidance
 from .guidance.phasing import wrap_to_pi
+from .j2 import (
+    J2_EARTH,
+    R_BODY_ND,
+    STATUS_MAX_STEPS,
+    predict_target_state_secular_j2,
+    propagate_j2,
+    status_name,
+)
 from .maneuvers import (
     LambertTerminalPlan,
     apply_lambert_terminal,
     plan_lambert_rendezvous,
+    plan_lambert_rendezvous_secular_j2,
 )
-from .nondim import MU_EARTH
-from .orbit import propagate_lagrange_dim
+from .nondim import (
+    LU,
+    MU_EARTH,
+    TU,
+    nondimensionalize_cartesian,
+)
+from .orbit import propagate_lagrange_cart, propagate_lagrange_dim
 from .sequence import ImpulseSequence
 from .sim.rendezvous_sim import propagate_discrete_guidance_rendezvous
 from .states import (
@@ -743,13 +758,487 @@ def run_rendezvous(config: RendezvousConfig) -> RendezvousResult:
     )
 
 
+@dataclass(frozen=True)
+class J2TerminalEvaluation:
+    """
+    Result of evaluating a terminal Lambert leg under two-body + J2 dynamics.
+
+    Distances and velocities are reported in the units selected by
+    ``units``: canonical (``LU``, ``LU/TU``, ``TU``) when ``"canonical"`` or
+    SI Earth units (m, m/s, s) when ``"si"``. Angles are radians. All
+    ``*_residual`` fields are dimensionless relative residuals.
+
+    Attributes
+    ----------
+    status : str
+        Aggregate status: ``"ok"`` when both propagations succeeded, else
+        the most severe propagation failure name (e.g. ``"max_steps"``).
+    success : bool
+        True only when both chaser and target J2 propagations succeeded.
+    propagation_status : str
+        Alias of ``status`` for compatibility with simulator diagnostics.
+    chaser_propagation_status, target_propagation_status : str
+        Individual ``propagate_j2`` status names.
+    units : {"canonical", "si"}
+        Unit convention of the reported values.
+    tof : float
+        Terminal time of flight in the input units (``TU`` or s).
+    j2 : float
+        J2 coefficient used for propagation.
+    final_separation : float
+        Position separation between the actual J2 chaser arrival (after
+        applying ``dv2``) and the actual J2 target final state; NaN on
+        propagation failure.
+    final_velocity_error : float
+        Velocity error between the post-``dv2`` J2 chaser and actual target.
+    final_phase_diff : float
+        Wrapped true-longitude difference ``L_chaser - L_target`` at the
+        final epoch in radians.
+    target_prediction_error_pos, target_prediction_error_vel : float
+        Absolute difference between the predicted target final state and the
+        actual J2-propagated target final state.
+    target_prediction_error_pos_rel, target_prediction_error_vel_rel : float
+        The same prediction errors normalized by the actual target final
+        state norm.
+    chaser_j2_deviation_pos, chaser_j2_deviation_vel : float
+        Deviation of the actual J2 chaser arrival (after ``dv1``, before
+        ``dv2``) from the two-body Lambert-predicted arrival.
+    chaser_j2_deviation_pos_rel, chaser_j2_deviation_vel_rel : float
+        The same deviations normalized by the two-body arrival norm.
+    lambert_position_residual, lambert_velocity_residual,
+    lambert_final_velocity_match_residual : float
+        Relative Lambert validation residuals. Taken from ``plan`` when
+        supplied; otherwise computed from the two-body chaser transfer
+        against the predicted target final state.
+    chaser_final : np.ndarray | None
+        Actual J2 chaser final Cartesian state after applying ``dv2``, or
+        None on failure.
+    target_final : np.ndarray | None
+        Actual J2 target final Cartesian state, or None on failure.
+    target_final_predicted : np.ndarray | None
+        Predicted target final Cartesian state used for the prediction error.
+    chaser_final_two_body : np.ndarray | None
+        Two-body Lambert-predicted chaser arrival state (after ``dv1``,
+        before ``dv2``).
+    chaser_final_j2 : np.ndarray | None
+        Actual J2 chaser arrival state before applying ``dv2``.
+    chaser_n_steps, target_n_steps : int
+        Solver steps taken by the chaser and target J2 propagations.
+    chaser_n_rejected, target_n_rejected : int
+        Rejected solver steps for each propagation.
+    """
+
+    status: str
+    success: bool
+    propagation_status: str
+    chaser_propagation_status: str
+    target_propagation_status: str
+    units: str
+    tof: float
+    j2: float
+    final_separation: float
+    final_velocity_error: float
+    final_phase_diff: float
+    target_prediction_error_pos: float
+    target_prediction_error_vel: float
+    target_prediction_error_pos_rel: float
+    target_prediction_error_vel_rel: float
+    chaser_j2_deviation_pos: float
+    chaser_j2_deviation_vel: float
+    chaser_j2_deviation_pos_rel: float
+    chaser_j2_deviation_vel_rel: float
+    lambert_position_residual: float
+    lambert_velocity_residual: float
+    lambert_final_velocity_match_residual: float
+    chaser_final: np.ndarray | None
+    target_final: np.ndarray | None
+    target_final_predicted: np.ndarray | None
+    chaser_final_two_body: np.ndarray | None
+    chaser_final_j2: np.ndarray | None
+    chaser_n_steps: int
+    target_n_steps: int
+    chaser_n_rejected: int
+    target_n_rejected: int
+
+
+def evaluate_j2_terminal_rendezvous(
+    chaser_state: np.ndarray | jnp.ndarray,
+    target_state: np.ndarray | jnp.ndarray,
+    dv1: np.ndarray | jnp.ndarray,
+    dv2: np.ndarray | jnp.ndarray,
+    tof: float,
+    *,
+    target_final_predicted: np.ndarray | jnp.ndarray | None = None,
+    plan: LambertTerminalPlan | None = None,
+    j2: float = J2_EARTH,
+    r_body: float = R_BODY_ND,
+    mu: float = 1.0,
+    rtol: float = 1e-10,
+    atol: float = 1e-10,
+    max_steps: int = 8192,
+    solver: str = "Tsit5",
+    units: str = "canonical",
+) -> J2TerminalEvaluation:
+    """
+    Evaluate a terminal Lambert leg with actual two-body + J2 propagation.
+
+    Starting from the terminal-epoch chaser state, ``dv1`` is added and the
+    chaser is propagated over ``tof`` with adaptive diffrax
+    :func:`ilf.j2.propagate_j2`; ``dv2`` is then applied at arrival. The
+    target is propagated over the same interval under two-body + J2. The
+    helper reports the actual final separation/velocity error/phase
+    difference, the target prediction error against a predicted final target
+    state (or two-body prediction by default), the chaser's J2 deviation
+    from the two-body Lambert-predicted arrival, and the Lambert validation
+    residuals (from ``plan`` when supplied).
+
+    Parameters
+    ----------
+    chaser_state : array-like, shape (6,)
+        Chaser Cartesian state at the terminal epoch, before applying
+        ``dv1``.
+    target_state : array-like, shape (6,)
+        Target Cartesian state at the terminal epoch.
+    dv1 : array-like, shape (3,)
+        First terminal impulse (applied to the chaser before propagation).
+    dv2 : array-like, shape (3,)
+        Final velocity-matching impulse applied at arrival.
+    tof : float
+        Terminal time of flight (``TU`` for canonical units, seconds for SI).
+    target_final_predicted : array-like, shape (6,), optional
+        Predicted target final Cartesian state for the prediction-error
+        metric (e.g. from :func:`predict_target_state_secular_j2`). When
+        omitted, the two-body Lagrange prediction from ``target_state`` is
+        used.
+    plan : LambertTerminalPlan, optional
+        Planner result used to report its Lambert validation residuals.
+        ``dv1``/``dv2``/``tof`` always come from the explicit arguments.
+    j2 : float, optional
+        J2 coefficient; ``0.0`` gives two-body propagation. Default is
+        ``J2_EARTH``.
+    r_body : float, optional
+        Body equatorial radius in canonical length units. Default is
+        ``R_EARTH / LU``.
+    mu : float, optional
+        Canonical gravitational parameter passed to :func:`propagate_j2`.
+        Must be 1.0 when ``units="si"`` (ILF Earth scaling). Default is 1.0.
+    rtol, atol : float, optional
+        Adaptive tolerances for the terminal J2 propagation. Default is
+        1e-10 (intentionally tighter than the simulator default).
+    max_steps : int, optional
+        Maximum solver steps per propagation. Default is 8192.
+    solver : {"Tsit5", "Dopri5", "Dopri8", "Bosh3"}, optional
+        Diffrax explicit Runge-Kutta solver name. Default is ``"Tsit5"``.
+    units : {"canonical", "si"}, optional
+        Input/output unit convention. ``"canonical"`` uses ``LU``, ``LU/TU``,
+        ``TU`` and ``mu=1``; ``"si"`` uses metres, metres per second, seconds
+        with the ILF Earth scaling (:mod:`ilf.nondim`). Default is
+        ``"canonical"``.
+
+    Returns
+    -------
+    J2TerminalEvaluation
+        Metrics in the selected units. On propagation failure the result is
+        not silently valid: ``success`` is False, ``status`` is the failure
+        name, and metric fields are NaN (state fields are None).
+
+    Raises
+    ------
+    ValueError
+        If inputs have invalid shapes/values, parameters are invalid, or
+        ``units="si"`` is combined with ``mu != 1.0``.
+    """
+    if units not in ("canonical", "si"):
+        raise ValueError("units must be 'canonical' or 'si'.")
+    if not np.isfinite(float(tof)) or float(tof) < 0.0:
+        raise ValueError(f"tof must be finite and non-negative, got {tof!r}")
+    if rtol <= 0.0 or atol <= 0.0:
+        raise ValueError("rtol and atol must be > 0")
+    if max_steps < 1:
+        raise ValueError("max_steps must be >= 1")
+    if mu <= 0.0:
+        raise ValueError("mu must be > 0")
+    if units == "si" and abs(float(mu) - 1.0) > 1e-12:
+        raise ValueError(
+            "units='si' uses ILF Earth canonical scaling and requires mu=1.0."
+        )
+
+    chaser_arr = np.asarray(chaser_state, dtype=float)
+    target_arr = np.asarray(target_state, dtype=float)
+    dv1_arr = np.asarray(dv1, dtype=float)
+    dv2_arr = np.asarray(dv2, dtype=float)
+    if chaser_arr.shape != (6,) or target_arr.shape != (6,):
+        raise ValueError("chaser_state and target_state must be 6-vectors.")
+    if dv1_arr.shape != (3,) or dv2_arr.shape != (3,):
+        raise ValueError("dv1 and dv2 must be 3-vectors.")
+    if not (
+        np.all(np.isfinite(chaser_arr))
+        and np.all(np.isfinite(target_arr))
+        and np.all(np.isfinite(dv1_arr))
+        and np.all(np.isfinite(dv2_arr))
+    ):
+        raise ValueError("States and impulses must be finite.")
+
+    predicted_arr: np.ndarray | None = None
+    if target_final_predicted is not None:
+        predicted_arr = np.asarray(target_final_predicted, dtype=float)
+        if predicted_arr.shape != (6,):
+            raise ValueError("target_final_predicted must be a 6-vector.")
+        if not np.all(np.isfinite(predicted_arr)):
+            raise ValueError("target_final_predicted must be finite.")
+
+    lu = float(LU)
+    tu = float(TU)
+    if units == "si":
+        pos_scale = lu
+        vel_scale = lu / tu
+        chaser_c = np.asarray(nondimensionalize_cartesian(chaser_arr), dtype=float)
+        target_c = np.asarray(nondimensionalize_cartesian(target_arr), dtype=float)
+        dv1_c = dv1_arr * tu / lu
+        dv2_c = dv2_arr * tu / lu
+        tof_c = float(tof) / tu
+        predicted_c = (
+            None
+            if predicted_arr is None
+            else np.asarray(
+                nondimensionalize_cartesian(predicted_arr), dtype=float
+            )
+        )
+    else:
+        pos_scale = 1.0
+        vel_scale = 1.0
+        chaser_c = chaser_arr
+        target_c = target_arr
+        dv1_c = dv1_arr
+        dv2_c = dv2_arr
+        tof_c = float(tof)
+        predicted_c = predicted_arr
+
+    chaser_post_dv1_c = chaser_c.copy()
+    chaser_post_dv1_c[3:] += dv1_c
+
+    # Two-body references for the predicted target final and Lambert chaser
+    # arrival. These use analytic Lagrange propagation and are not the
+    # actual J2 trajectory.
+    if tof_c == 0.0:
+        chaser_two_body_c = chaser_post_dv1_c.copy()
+        if predicted_c is None:
+            predicted_c = target_c.copy()
+    else:
+        chaser_two_body_c = np.asarray(
+            propagate_lagrange_cart(
+                tof_c, jnp.asarray(chaser_post_dv1_c)
+            ),
+            dtype=float,
+        )
+        if predicted_c is None:
+            predicted_c = np.asarray(
+                propagate_lagrange_cart(tof_c, jnp.asarray(target_c)),
+                dtype=float,
+            )
+
+    chaser_result = propagate_j2(
+        tof_c,
+        jnp.asarray(chaser_post_dv1_c),
+        j2=float(j2),
+        mu=float(mu),
+        r_body=float(r_body),
+        rtol=float(rtol),
+        atol=float(atol),
+        max_steps=int(max_steps),
+        solver=str(solver),
+    )
+    target_result = propagate_j2(
+        tof_c,
+        jnp.asarray(target_c),
+        j2=float(j2),
+        mu=float(mu),
+        r_body=float(r_body),
+        rtol=float(rtol),
+        atol=float(atol),
+        max_steps=int(max_steps),
+        solver=str(solver),
+    )
+    chaser_ok = bool(chaser_result.success)
+    target_ok = bool(target_result.success)
+    chaser_status = chaser_result.status
+    target_status = target_result.status
+    chaser_n_steps = int(chaser_result.n_steps)
+    target_n_steps = int(target_result.n_steps)
+    chaser_n_rejected = int(chaser_result.n_rejected)
+    target_n_rejected = int(target_result.n_rejected)
+
+    if not (chaser_ok and target_ok):
+        codes = [
+            int(chaser_result.status_code),
+            int(target_result.status_code),
+        ]
+        failure_codes = [code for code in codes if code >= STATUS_MAX_STEPS]
+        status = (
+            status_name(max(failure_codes)) if failure_codes else "solver_failed"
+        )
+        nan = float("nan")
+        return J2TerminalEvaluation(
+            status=status,
+            success=False,
+            propagation_status=status,
+            chaser_propagation_status=chaser_status,
+            target_propagation_status=target_status,
+            units=units,
+            tof=float(tof),
+            j2=float(j2),
+            final_separation=nan,
+            final_velocity_error=nan,
+            final_phase_diff=nan,
+            target_prediction_error_pos=nan,
+            target_prediction_error_vel=nan,
+            target_prediction_error_pos_rel=nan,
+            target_prediction_error_vel_rel=nan,
+            chaser_j2_deviation_pos=nan,
+            chaser_j2_deviation_vel=nan,
+            chaser_j2_deviation_pos_rel=nan,
+            chaser_j2_deviation_vel_rel=nan,
+            lambert_position_residual=nan,
+            lambert_velocity_residual=nan,
+            lambert_final_velocity_match_residual=nan,
+            chaser_final=None,
+            target_final=None,
+            target_final_predicted=None,
+            chaser_final_two_body=None,
+            chaser_final_j2=None,
+            chaser_n_steps=chaser_n_steps,
+            target_n_steps=target_n_steps,
+            chaser_n_rejected=chaser_n_rejected,
+            target_n_rejected=target_n_rejected,
+        )
+
+    chaser_j2_c = np.asarray(chaser_result.state, dtype=float)
+    target_final_c = np.asarray(target_result.state, dtype=float)
+    chaser_final_c = chaser_j2_c.copy()
+    chaser_final_c[3:] += dv2_c
+
+    final_separation_c = float(
+        np.linalg.norm(chaser_final_c[:3] - target_final_c[:3])
+    )
+    final_velocity_error_c = float(
+        np.linalg.norm(chaser_final_c[3:] - target_final_c[3:])
+    )
+    ch_mee = np.asarray(
+        cartesian_to_mee(jnp.asarray(chaser_final_c), float(mu)), dtype=float
+    )
+    tg_mee = np.asarray(
+        cartesian_to_mee(jnp.asarray(target_final_c), float(mu)), dtype=float
+    )
+    final_phase_diff = float(
+        np.asarray(wrap_to_pi(ch_mee[5] - tg_mee[5]))
+    )
+
+    assert predicted_c is not None
+    pred_pos_err_c = float(
+        np.linalg.norm(predicted_c[:3] - target_final_c[:3])
+    )
+    pred_vel_err_c = float(
+        np.linalg.norm(predicted_c[3:] - target_final_c[3:])
+    )
+    target_norm_pos = max(float(np.linalg.norm(target_final_c[:3])), 1e-30)
+    target_norm_vel = max(float(np.linalg.norm(target_final_c[3:])), 1e-30)
+
+    j2_dev_pos_c = float(
+        np.linalg.norm(chaser_j2_c[:3] - chaser_two_body_c[:3])
+    )
+    j2_dev_vel_c = float(
+        np.linalg.norm(chaser_j2_c[3:] - chaser_two_body_c[3:])
+    )
+    two_body_norm_pos = max(
+        float(np.linalg.norm(chaser_two_body_c[:3])), 1e-30
+    )
+    two_body_norm_vel = max(
+        float(np.linalg.norm(chaser_two_body_c[3:])), 1e-30
+    )
+
+    if plan is not None:
+        lambert_pos_res = float(plan.position_residual)
+        lambert_vel_res = float(plan.velocity_residual)
+        lambert_final_vel_res = float(plan.final_velocity_match_residual)
+    else:
+        pred_norm_pos = max(float(np.linalg.norm(predicted_c[:3])), 1e-30)
+        v2_implied = predicted_c[3:] - dv2_c
+        v2_implied_norm = max(float(np.linalg.norm(v2_implied)), 1e-30)
+        pred_norm_vel = max(float(np.linalg.norm(predicted_c[3:])), 1e-30)
+        lambert_pos_res = float(
+            np.linalg.norm(chaser_two_body_c[:3] - predicted_c[:3])
+        ) / pred_norm_pos
+        lambert_vel_res = float(
+            np.linalg.norm(chaser_two_body_c[3:] - v2_implied)
+        ) / v2_implied_norm
+        lambert_final_vel_res = float(
+            np.linalg.norm(
+                (chaser_two_body_c[3:] + dv2_c) - predicted_c[3:]
+            )
+        ) / pred_norm_vel
+
+    chaser_final_out = chaser_final_c.copy()
+    chaser_final_out[:3] *= pos_scale
+    chaser_final_out[3:] *= vel_scale
+    target_final_out = target_final_c.copy()
+    target_final_out[:3] *= pos_scale
+    target_final_out[3:] *= vel_scale
+    predicted_out = predicted_c.copy()
+    predicted_out[:3] *= pos_scale
+    predicted_out[3:] *= vel_scale
+    chaser_two_body_out = chaser_two_body_c.copy()
+    chaser_two_body_out[:3] *= pos_scale
+    chaser_two_body_out[3:] *= vel_scale
+    chaser_j2_out = chaser_j2_c.copy()
+    chaser_j2_out[:3] *= pos_scale
+    chaser_j2_out[3:] *= vel_scale
+
+    return J2TerminalEvaluation(
+        status="ok",
+        success=True,
+        propagation_status="ok",
+        chaser_propagation_status=chaser_status,
+        target_propagation_status=target_status,
+        units=units,
+        tof=float(tof),
+        j2=float(j2),
+        final_separation=final_separation_c * pos_scale,
+        final_velocity_error=final_velocity_error_c * vel_scale,
+        final_phase_diff=final_phase_diff,
+        target_prediction_error_pos=pred_pos_err_c * pos_scale,
+        target_prediction_error_vel=pred_vel_err_c * vel_scale,
+        target_prediction_error_pos_rel=pred_pos_err_c / target_norm_pos,
+        target_prediction_error_vel_rel=pred_vel_err_c / target_norm_vel,
+        chaser_j2_deviation_pos=j2_dev_pos_c * pos_scale,
+        chaser_j2_deviation_vel=j2_dev_vel_c * vel_scale,
+        chaser_j2_deviation_pos_rel=j2_dev_pos_c / two_body_norm_pos,
+        chaser_j2_deviation_vel_rel=j2_dev_vel_c / two_body_norm_vel,
+        lambert_position_residual=lambert_pos_res,
+        lambert_velocity_residual=lambert_vel_res,
+        lambert_final_velocity_match_residual=lambert_final_vel_res,
+        chaser_final=chaser_final_out,
+        target_final=target_final_out,
+        target_final_predicted=predicted_out,
+        chaser_final_two_body=chaser_two_body_out,
+        chaser_final_j2=chaser_j2_out,
+        chaser_n_steps=chaser_n_steps,
+        target_n_steps=target_n_steps,
+        chaser_n_rejected=chaser_n_rejected,
+        target_n_rejected=target_n_rejected,
+    )
+
+
 __all__ = [
     "KEP0_CHASER",
     "KEP0_TARGET",
+    "J2TerminalEvaluation",
     "RendezvousConfig",
     "RendezvousResult",
     "assemble_stage",
+    "evaluate_j2_terminal_rendezvous",
+    "plan_lambert_rendezvous_secular_j2",
     "plan_terminal_stage",
+    "predict_target_state_secular_j2",
     "run_iqlaw_stage",
     "run_rendezvous",
 ]

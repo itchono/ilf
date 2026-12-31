@@ -1,9 +1,15 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
 
+from .j2 import (
+    J2_EARTH,
+    R_BODY_ND,
+    predict_target_state_secular_j2,
+)
 from .lambert import solve_lambert
 from .orbit import propagate_lagrange_dim
 from .sequence import ImpulseSequence
@@ -116,12 +122,38 @@ def _as_sequence(value: int | bool | Sequence) -> list:
     return list(value)
 
 
-def plan_lambert_rendezvous(
+def _parse_target_final_state(
+    target_final_state: Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parse ``target_final_state`` as ``[r_f, v_f]`` or ``(r_f, v_f)``."""
+    arr = np.asarray(target_final_state, dtype=float)
+    if arr.shape == (2, 3):
+        r_final = arr[0].copy()
+        v_final = arr[1].copy()
+    elif arr.shape == (6,):
+        r_final = arr[:3].copy()
+        v_final = arr[3:].copy()
+    else:
+        raise ValueError(
+            "target_final_state must be a 6-vector [r_f, v_f] or a "
+            f"(2, 3) pair (r_f, v_f), got shape {arr.shape}"
+        )
+    if not (np.all(np.isfinite(r_final)) and np.all(np.isfinite(v_final))):
+        raise ValueError("target_final_state must be finite.")
+    if float(np.linalg.norm(r_final)) <= 0.0:
+        raise ValueError("target_final_state position must be non-zero.")
+    if float(np.linalg.norm(v_final)) <= 0.0:
+        raise ValueError("target_final_state velocity must be non-zero.")
+    return r_final, v_final
+
+
+def _plan_lambert_to_final_state(
     r_chaser: np.ndarray,
     v_chaser: np.ndarray,
-    r_target: np.ndarray,
-    v_target: np.ndarray,
+    r_target_final: np.ndarray,
+    v_target_final: np.ndarray,
     tof: float,
+    *,
     mu: float = 1.0,
     revs_candidates: int | Sequence[int] = (0,),
     is_low_paths: bool | Sequence[bool] = (True, False),
@@ -129,69 +161,41 @@ def plan_lambert_rendezvous(
     vel_tol_rel: float = 1e-5,
 ) -> LambertTerminalPlan:
     """
-    Plan and validate a two-impulse multi-rev Lambert rendezvous.
+    Validate and select a Lambert transfer to a supplied final target state.
 
-    The target is propagated ahead under two-body motion from the current
-    epoch by ``tof``. For every candidate ``(revs, is_low_path)`` pair,
-    :func:`ilf.lambert.solve_lambert` is solved from the current chaser
-    position to the future target position over ``tof``. Each candidate is
-    validated independently by propagating ``(r_chaser, v1)`` over ``tof``:
-    its arrival position and velocity must be finite and match the target
-    final position and the Lambert arrival velocity within relative
-    tolerances. The valid candidate with the smallest
-    ``||dv1|| + ||dv2||`` is selected.
-
-    Parameters
-    ----------
-    r_chaser, v_chaser : np.ndarray
-        Chaser position and velocity at the current epoch.
-    r_target, v_target : np.ndarray
-        Target position and velocity at the same current epoch.
-    tof : float
-        Time of flight for the terminal transfer.
-    mu : float, optional
-        Gravitational parameter. Default is 1.0 (canonical units).
-    revs_candidates : int or Sequence[int], optional
-        Complete revolution counts to try. Negative values are ignored.
-        Default is ``(0,)``.
-    is_low_paths : bool or Sequence[bool], optional
-        Lambert path branches to try. Default is ``(True, False)``.
-    pos_tol_rel : float, optional
-        Relative position-residual tolerance for accepting a candidate.
-        Default is 1e-5.
-    vel_tol_rel : float, optional
-        Relative velocity-residual tolerance for accepting a candidate.
-        Default is 1e-5.
-
-    Returns
-    -------
-    LambertTerminalPlan
-        Validated terminal plan with ``dv1``, ``dv2``, ``tof`` and final
-        target state.
-
-    Raises
-    ------
-    ValueError
-        If ``tof`` is not positive, no candidate is valid, or the selected
-        candidate fails the final velocity-match check.
+    Core candidate-validation routine shared by the baseline/override
+    :func:`plan_lambert_rendezvous` and the secular-J2 aim-ahead
+    :func:`plan_lambert_rendezvous_secular_j2`. Units are those of the inputs
+    (consistent with ``mu``); ``r_target_final``/``v_target_final`` are the
+    final target Cartesian state at ``current_time + tof``.
     """
-    if not np.isfinite(tof) or tof <= 0:
+    if not np.isfinite(float(tof)) or float(tof) <= 0.0:
         raise ValueError(f"tof must be finite and positive, got {tof!r}")
 
     r_c = np.asarray(r_chaser, dtype=float)
     v_c = np.asarray(v_chaser, dtype=float)
-    r_t = np.asarray(r_target, dtype=float)
-    v_t = np.asarray(v_target, dtype=float)
+    r_tf = np.asarray(r_target_final, dtype=float)
+    v_tf = np.asarray(v_target_final, dtype=float)
+    for name, arr in (
+        ("r_chaser", r_c),
+        ("v_chaser", v_c),
+        ("r_target_final", r_tf),
+        ("v_target_final", v_tf),
+    ):
+        if arr.shape != (3,):
+            raise ValueError(f"{name} must be a 3-vector.")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"{name} must be finite.")
+    if float(np.linalg.norm(r_tf)) <= 0.0 or float(np.linalg.norm(v_tf)) <= 0.0:
+        raise ValueError("target final state must be non-zero.")
     mu_f = float(mu)
-
-    # Target future state at the final epoch.
-    r_tf, v_tf = propagate_lagrange_dim(tof, r_t, v_t, mu_f)
-    r_tf = np.asarray(r_tf, dtype=float)
-    v_tf = np.asarray(v_tf, dtype=float)
+    tof_f = float(tof)
     r_tf_norm = max(float(np.linalg.norm(r_tf)), 1e-30)
     v_tf_norm = max(float(np.linalg.norm(v_tf)), 1e-30)
 
-    revs_list = [int(revs) for revs in _as_sequence(revs_candidates) if int(revs) >= 0]
+    revs_list = [
+        int(revs) for revs in _as_sequence(revs_candidates) if int(revs) >= 0
+    ]
     if not revs_list:
         raise ValueError("revs_candidates must contain at least one non-negative int")
     low_paths = [bool(low) for low in _as_sequence(is_low_paths)]
@@ -216,7 +220,7 @@ def plan_lambert_rendezvous(
                 v1_raw, v2_raw = solve_lambert(
                     r_c,
                     r_tf,
-                    float(tof),
+                    tof_f,
                     mu_f,
                     revs=revs,
                     is_low_path=is_low_path,
@@ -238,7 +242,7 @@ def plan_lambert_rendezvous(
                 candidates.append(info)
                 continue
 
-            r_arr_raw, v_arr_raw = propagate_lagrange_dim(tof, r_c, v1, mu_f)
+            r_arr_raw, v_arr_raw = propagate_lagrange_dim(tof_f, r_c, v1, mu_f)
             r_arr = np.asarray(r_arr_raw, dtype=float)
             v_arr = np.asarray(v_arr_raw, dtype=float)
             if not (np.all(np.isfinite(r_arr)) and np.all(np.isfinite(v_arr))):
@@ -286,7 +290,7 @@ def plan_lambert_rendezvous(
             plan = LambertTerminalPlan(
                 dv1=dv1,
                 dv2=dv2,
-                tof=float(tof),
+                tof=tof_f,
                 revs=revs,
                 is_low_path=is_low_path,
                 v1_transfer=v1,
@@ -319,6 +323,204 @@ def plan_lambert_rendezvous(
         )
 
     return best
+
+
+def plan_lambert_rendezvous(
+    r_chaser: np.ndarray,
+    v_chaser: np.ndarray,
+    r_target: np.ndarray | None = None,
+    v_target: np.ndarray | None = None,
+    tof: float | None = None,
+    mu: float = 1.0,
+    revs_candidates: int | Sequence[int] = (0,),
+    is_low_paths: bool | Sequence[bool] = (True, False),
+    pos_tol_rel: float = 1e-5,
+    vel_tol_rel: float = 1e-5,
+    target_final_state: Any | None = None,
+) -> LambertTerminalPlan:
+    """
+    Plan and validate a two-impulse multi-rev Lambert rendezvous.
+
+    By default the target is propagated ahead under two-body motion from the
+    current epoch by ``tof``. Alternatively, pass ``target_final_state`` to
+    supply the final target Cartesian state directly (e.g. from an external
+    J2 predictor), which bypasses the internal two-body target propagation.
+    For every candidate ``(revs, is_low_path)`` pair,
+    :func:`ilf.lambert.solve_lambert` is solved from the current chaser
+    position to the final target position over ``tof``. Each candidate is
+    validated independently by propagating ``(r_chaser, v1)`` over ``tof``:
+    its arrival position and velocity must be finite and match the target
+    final position and the Lambert arrival velocity within relative
+    tolerances. The valid candidate with the smallest
+    ``||dv1|| + ||dv2||`` is selected.
+
+    Parameters
+    ----------
+    r_chaser, v_chaser : np.ndarray
+        Chaser position and velocity at the current epoch.
+    r_target, v_target : np.ndarray, optional
+        Target position and velocity at the same current epoch. Required
+        unless ``target_final_state`` is supplied.
+    tof : float
+        Time of flight for the terminal transfer.
+    mu : float, optional
+        Gravitational parameter. Default is 1.0 (canonical units).
+    revs_candidates : int or Sequence[int], optional
+        Complete revolution counts to try. Negative values are ignored.
+        Default is ``(0,)``.
+    is_low_paths : bool or Sequence[bool], optional
+        Lambert path branches to try. Default is ``(True, False)``.
+    pos_tol_rel : float, optional
+        Relative position-residual tolerance for accepting a candidate.
+        Default is 1e-5.
+    vel_tol_rel : float, optional
+        Relative velocity-residual tolerance for accepting a candidate.
+        Default is 1e-5.
+    target_final_state : array-like or tuple, optional
+        Externally supplied final target Cartesian state in the same units as
+        ``r_chaser``/``v_chaser`` and ``mu``, either a 6-vector
+        ``[r_f, v_f]`` or a tuple ``(r_f, v_f)`` of 3-vectors. When given,
+        internal two-body target propagation is bypassed.
+
+    Returns
+    -------
+    LambertTerminalPlan
+        Validated terminal plan with ``dv1``, ``dv2``, ``tof`` and final
+        target state.
+
+    Raises
+    ------
+    ValueError
+        If ``tof`` is not positive, a required target state is missing,
+        ``target_final_state`` has an invalid shape, no candidate is valid, or
+        the selected candidate fails the final velocity-match check.
+    """
+    if tof is None:
+        raise ValueError("tof is required")
+    if not np.isfinite(float(tof)) or float(tof) <= 0.0:
+        raise ValueError(f"tof must be finite and positive, got {tof!r}")
+    tof_f = float(tof)
+
+    r_c = np.asarray(r_chaser, dtype=float)
+    v_c = np.asarray(v_chaser, dtype=float)
+    mu_f = float(mu)
+
+    if target_final_state is not None:
+        r_tf, v_tf = _parse_target_final_state(target_final_state)
+    else:
+        if r_target is None or v_target is None:
+            raise ValueError(
+                "r_target and v_target are required when target_final_state "
+                "is not supplied."
+            )
+        r_t = np.asarray(r_target, dtype=float)
+        v_t = np.asarray(v_target, dtype=float)
+        r_tf_raw, v_tf_raw = propagate_lagrange_dim(tof_f, r_t, v_t, mu_f)
+        r_tf = np.asarray(r_tf_raw, dtype=float)
+        v_tf = np.asarray(v_tf_raw, dtype=float)
+
+    return _plan_lambert_to_final_state(
+        r_c,
+        v_c,
+        r_tf,
+        v_tf,
+        tof_f,
+        mu=mu_f,
+        revs_candidates=revs_candidates,
+        is_low_paths=is_low_paths,
+        pos_tol_rel=pos_tol_rel,
+        vel_tol_rel=vel_tol_rel,
+    )
+
+
+def plan_lambert_rendezvous_secular_j2(
+    r_chaser: np.ndarray,
+    v_chaser: np.ndarray,
+    r_target: np.ndarray,
+    v_target: np.ndarray,
+    tof: float,
+    *,
+    mu: float = 1.0,
+    j2: float = J2_EARTH,
+    r_body: float = R_BODY_ND,
+    include_mean_motion_j2: bool = False,
+    revs_candidates: int | Sequence[int] = (0,),
+    is_low_paths: bool | Sequence[bool] = (True, False),
+    pos_tol_rel: float = 1e-5,
+    vel_tol_rel: float = 1e-5,
+) -> LambertTerminalPlan:
+    """
+    Aim a Lambert terminal transfer at a secular-J2-predicted target final.
+
+    This is the canonical-unit aim-ahead variant of
+    :func:`plan_lambert_rendezvous`: the final target state is predicted with
+    :func:`ilf.j2.predict_target_state_secular_j2` and supplied through
+    ``target_final_state`` so the internal two-body target propagation is
+    bypassed. With ``j2=0`` the predicted final target matches two-body
+    Lagrange propagation and the plan matches the baseline. With ``j2>0`` the
+    predicted final target includes secular RAAN/argument-of-periapsis drift
+    (and optionally the first-order J2 mean-motion term), so the Lambert aim
+    shifts relative to the two-body baseline.
+
+    Parameters
+    ----------
+    r_chaser, v_chaser : np.ndarray
+        Canonical chaser position and velocity at the current epoch.
+    r_target, v_target : np.ndarray
+        Canonical target position and velocity at the same current epoch.
+    tof : float
+        Time of flight in canonical time units (``TU``).
+    mu : float, optional
+        Canonical gravitational parameter. Default is 1.0.
+    j2 : float, optional
+        J2 coefficient; ``0.0`` reproduces the two-body baseline. Default is
+        ``J2_EARTH``.
+    r_body : float, optional
+        Body equatorial radius in canonical length units. Default is
+        ``R_EARTH / LU``.
+    include_mean_motion_j2 : bool, optional
+        Include the first-order J2 secular mean-anomaly rate term in the
+        target prediction. Default is False.
+    revs_candidates : int or Sequence[int], optional
+        Complete revolution counts to try. Default is ``(0,)``.
+    is_low_paths : bool or Sequence[bool], optional
+        Lambert path branches to try. Default is ``(True, False)``.
+    pos_tol_rel, vel_tol_rel : float, optional
+        Relative Lambert validation tolerances. Default is 1e-5.
+
+    Returns
+    -------
+    LambertTerminalPlan
+        Validated terminal plan aimed at the secular-J2-predicted target
+        final state.
+    """
+    if not np.isfinite(float(tof)) or float(tof) <= 0.0:
+        raise ValueError(f"tof must be finite and positive, got {tof!r}")
+    r_c = np.asarray(r_chaser, dtype=float)
+    v_c = np.asarray(v_chaser, dtype=float)
+    target_cart = np.concatenate(
+        [np.asarray(r_target, dtype=float), np.asarray(v_target, dtype=float)]
+    )
+    target_final = predict_target_state_secular_j2(
+        target_cart,
+        float(tof),
+        j2=float(j2),
+        r_body=float(r_body),
+        mu=float(mu),
+        include_mean_motion_j2=include_mean_motion_j2,
+    )
+    return _plan_lambert_to_final_state(
+        r_c,
+        v_c,
+        np.asarray(target_final[:3], dtype=float),
+        np.asarray(target_final[3:], dtype=float),
+        float(tof),
+        mu=float(mu),
+        revs_candidates=revs_candidates,
+        is_low_paths=is_low_paths,
+        pos_tol_rel=pos_tol_rel,
+        vel_tol_rel=vel_tol_rel,
+    )
 
 
 def apply_lambert_terminal(

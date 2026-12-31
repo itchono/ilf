@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .converters import cartesian_to_keplerian, keplerian_to_cartesian
 from .nondim import LU, TU
 
 if TYPE_CHECKING:
@@ -262,6 +263,205 @@ def kep_secular_j2(
     )
 
     return jnp.array([0.0, 0.0, 0.0, d_raan, d_argp, 0.0])
+
+
+def predict_target_state_secular_j2(
+    target_cart: jax.Array | np.ndarray | Sequence[float],
+    tof: float,
+    *,
+    j2: float = J2_EARTH,
+    r_body: float = R_EARTH / LU,
+    mu: float = 1.0,
+    include_mean_motion_j2: bool = False,
+    return_diagnostics: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
+    """
+    Predict a target Cartesian state after ``tof`` using secular J2 rates.
+
+    The canonical Cartesian target state is converted to Keplerian elements,
+    the node and argument-of-periapsis rates from :func:`kep_secular_j2` are
+    applied linearly, and the mean anomaly is advanced by the two-body mean
+    motion. With ``include_mean_motion_j2=True`` the first-order secular J2
+    mean-anomaly rate correction
+
+    .. math::
+
+        \\dot{M}_{J2} = \\frac{3}{4} n J_2
+        \\left(\\frac{R_{body}}{p}\\right)^2 \\sqrt{1 - e^2}
+        \\left(3 \\cos^2 i - 1\\right)
+
+    is added to the two-body mean motion ``n`` (same sign convention as the
+    standard doubly-averaged first-order J2 secular model; ``p = a(1-e^2)``).
+    The correction is disabled by default because this predictor evolves
+    osculating elements as if they were mean elements, so the extra
+    mean-motion term inherits osculating/mean-mixing caveats.
+
+    Parameters
+    ----------
+    target_cart : array-like, shape (6,)
+        Canonical Cartesian target state ``[x, y, z, vx, vy, vz]`` in
+        ``LU`` and ``LU/TU``.
+    tof : float
+        Propagation time in canonical time units (``TU``). May be negative.
+    j2 : float, optional
+        J2 coefficient; ``0.0`` reduces to two-body propagation. Default is
+        ``J2_EARTH``.
+    r_body : float, optional
+        Body equatorial radius in canonical length units. Default is
+        ``R_EARTH / LU``.
+    mu : float, optional
+        Canonical gravitational parameter. Default is 1.0.
+    include_mean_motion_j2 : bool, optional
+        Include the first-order J2 secular mean-anomaly rate term. Default is
+        False.
+    return_diagnostics : bool, optional
+        If True, return ``(predicted_cart, diagnostics)`` where diagnostics
+        is a dict with initial/final Keplerian elements, secular rates,
+        mean motions, and mean anomalies. Default is False.
+
+    Returns
+    -------
+    np.ndarray
+        Predicted canonical Cartesian state shape ``(6,)``; or a tuple
+        ``(predicted_cart, diagnostics)`` when ``return_diagnostics`` is
+        True.
+
+    Raises
+    ------
+    ValueError
+        If ``target_cart`` is not a finite 6-vector, parameters are invalid,
+        the target orbit is not elliptic (``a <= 0`` or ``e >= 1``), or the
+        Kepler equation fails to converge.
+
+    Notes
+    -----
+    Angles are wrapped to ``[-pi, pi]`` in the returned elements and
+    diagnostics. With ``j2=0`` this function matches two-body Lagrange
+    propagation of the target to numerical tolerance. This is a first-order
+    secular (doubly-averaged) predictor, not a replacement for the numerical
+    two-body+J2 propagation in :func:`propagate_j2`; short-period J2
+    oscillations are not modeled.
+    """
+    cart_arr = np.asarray(target_cart, dtype=float)
+    if cart_arr.shape != (6,):
+        raise ValueError("target_cart must have shape (6,).")
+    if not np.all(np.isfinite(cart_arr)):
+        raise ValueError("target_cart must be finite.")
+    if float(np.linalg.norm(cart_arr[:3])) <= 0.0:
+        raise ValueError("target_cart position must be non-zero.")
+    if not np.isfinite(float(tof)):
+        raise ValueError("tof must be finite.")
+    if mu <= 0.0:
+        raise ValueError("mu must be > 0")
+    if r_body <= 0.0:
+        raise ValueError("r_body must be > 0")
+    if not np.isfinite(float(j2)):
+        raise ValueError("j2 must be finite")
+
+    kep = np.asarray(
+        cartesian_to_keplerian(jnp.asarray(cart_arr), float(mu)), dtype=float
+    )
+    if not np.all(np.isfinite(kep)):
+        raise ValueError("target_cart failed Keplerian conversion.")
+    a, e, inc, raan, argp, nu = (float(value) for value in kep)
+    if a <= 0.0 or e >= 1.0:
+        raise ValueError(
+            "secular-J2 predictor requires an elliptic target orbit "
+            f"(got a={a!r}, e={e!r})."
+        )
+
+    rates = np.asarray(
+        kep_secular_j2(
+            jnp.asarray(kep), mu=float(mu), j2=float(j2), r_body=float(r_body)
+        ),
+        dtype=float,
+    )
+    d_raan = float(rates[3])
+    d_argp = float(rates[4])
+
+    n = float(np.sqrt(mu / a**3))
+    p = a * (1.0 - e**2)
+    d_mean_motion_j2 = float(
+        0.75
+        * n
+        * float(j2)
+        * (float(r_body) / p) ** 2
+        * np.sqrt(1.0 - e**2)
+        * (3.0 * np.cos(inc) ** 2 - 1.0)
+    )
+    n_effective = n + d_mean_motion_j2 if include_mean_motion_j2 else n
+
+    # True anomaly -> mean anomaly at the initial epoch.
+    ecc_anomaly0 = 2.0 * np.arctan2(
+        np.sqrt(1.0 - e) * np.sin(0.5 * nu),
+        np.sqrt(1.0 + e) * np.cos(0.5 * nu),
+    )
+    mean_anomaly0 = float(ecc_anomaly0 - e * np.sin(ecc_anomaly0))
+    mean_anomaly_final = mean_anomaly0 + n_effective * float(tof)
+
+    # Solve Kepler's equation for the final eccentric anomaly (elliptic).
+    mean_wrapped = float(
+        (mean_anomaly_final + np.pi) % (2.0 * np.pi) - np.pi
+    )
+    ecc_anomaly = (
+        mean_wrapped
+        if e < 0.8
+        else np.pi * np.sign(mean_wrapped)
+    )
+    converged = False
+    for _ in range(100):
+        residual = ecc_anomaly - e * np.sin(ecc_anomaly) - mean_wrapped
+        derivative = 1.0 - e * np.cos(ecc_anomaly)
+        if derivative == 0.0:
+            break
+        step = -residual / derivative
+        ecc_anomaly += step
+        if abs(step) < 1e-14:
+            converged = True
+            break
+    if not converged:
+        raise ValueError(
+            "Kepler equation did not converge for secular-J2 prediction "
+            f"(M={mean_anomaly_final!r}, e={e!r})."
+        )
+
+    true_anomaly_final = 2.0 * np.arctan2(
+        np.sqrt(1.0 + e) * np.sin(0.5 * ecc_anomaly),
+        np.sqrt(1.0 - e) * np.cos(0.5 * ecc_anomaly),
+    )
+    raan_final = float((raan + d_raan * float(tof) + np.pi) % (2.0 * np.pi) - np.pi)
+    argp_final = float((argp + d_argp * float(tof) + np.pi) % (2.0 * np.pi) - np.pi)
+    nu_final = float(
+        (true_anomaly_final + np.pi) % (2.0 * np.pi) - np.pi
+    )
+    kep_final = np.array(
+        [a, e, inc, raan_final, argp_final, nu_final], dtype=float
+    )
+    predicted = np.asarray(
+        keplerian_to_cartesian(jnp.asarray(kep_final), float(mu)), dtype=float
+    )
+
+    if not return_diagnostics:
+        return predicted
+    diagnostics = {
+        "initial_kep": kep,
+        "final_kep": kep_final,
+        "rates": rates,
+        "d_raan": d_raan,
+        "d_argp": d_argp,
+        "mean_motion": n,
+        "d_mean_motion_j2": d_mean_motion_j2,
+        "mean_motion_effective": float(n_effective),
+        "initial_mean_anomaly": mean_anomaly0,
+        "final_mean_anomaly": float(mean_anomaly_final),
+        "semi_latus_rectum": float(p),
+        "tof": float(tof),
+        "j2": float(j2),
+        "r_body": float(r_body),
+        "mu": float(mu),
+        "include_mean_motion_j2": bool(include_mean_motion_j2),
+    }
+    return predicted, diagnostics
 
 
 def cartesian_j2_rhs(
