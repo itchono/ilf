@@ -14,6 +14,12 @@ from ilf.guidance.laws import register_guidance_law
 from ilf.nondim import LU, MU_EARTH, TU
 from ilf.orbit import propagate_lagrange_cart
 from ilf.sim import propagate_continuous_guidance
+from ilf.sim.continuous_sim import (
+    _RESULT_CONVERGED,
+    _RESULT_MAX_TIME,
+    _RESULT_NONFINITE,
+    _trim_saved_samples,
+)
 
 KEP0_CHASER = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
 KEP0_TARGET = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
@@ -486,3 +492,59 @@ def test_input_validation_and_headless_source():
     ).read_text(encoding="utf-8")
     assert "plt.show" not in source
     assert "pyplot" not in source
+
+
+def test_trim_saved_samples_distinguishes_padding_from_nonfinite():
+    """t_eval/event inf padding is harmless; genuine nonfinite rows flag."""
+    ts = np.array([0.0, 1.0, np.inf, np.inf])
+    chaser = np.zeros((4, 6))
+    target = np.zeros((4, 6))
+    control = np.zeros((4, 3))
+    clf = np.ones(4)
+    chaser[2:] = np.inf
+    target[2:] = np.inf
+    control[2:] = np.inf
+    clf[2:] = np.inf
+
+    out_ts, _, _, _, out_clf, code = _trim_saved_samples(
+        ts, chaser, target, control, clf, _RESULT_MAX_TIME
+    )
+    assert out_ts.size == 2
+    assert out_clf.size == 2
+    assert code == _RESULT_MAX_TIME
+
+    # Post-event clearing to inf (e.g. t_eval samples after event) is also
+    # padding, not a nonfinite failure.
+    event_ts = np.array([0.0, 1.0, np.inf])
+    event_state = np.zeros((3, 6))
+    event_control = np.zeros((3, 3))
+    event_clf = np.ones(3)
+    event_state[2] = np.inf
+    event_control[2] = np.inf
+    event_clf[2] = np.inf
+    out_ts, _, _, _, _, code = _trim_saved_samples(
+        event_ts,
+        event_state,
+        event_state,
+        event_control,
+        event_clf,
+        _RESULT_CONVERGED,
+    )
+    assert out_ts.size == 2
+    assert code == _RESULT_CONVERGED
+
+    # A finite-timestamp row with a nonfinite saved value is a genuine
+    # nonfinite failure, even if the solver result looked successful.
+    bad_ts = np.array([0.0, 1.0, 2.0, np.inf])
+    bad_state = np.zeros((4, 6))
+    bad_control = np.zeros((4, 3))
+    bad_clf = np.ones(4)
+    bad_state[2, 0] = np.nan
+    bad_state[3] = np.inf
+    bad_control[3] = np.inf
+    bad_clf[3] = np.inf
+    out_ts, _, _, _, _, code = _trim_saved_samples(
+        bad_ts, bad_state, bad_state, bad_control, bad_clf, _RESULT_CONVERGED
+    )
+    assert out_ts.size == 2
+    assert code == _RESULT_NONFINITE

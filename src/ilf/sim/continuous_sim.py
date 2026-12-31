@@ -181,19 +181,6 @@ def _clf_from_mee(
     return guidance.clf(law_chaser, law_target)
 
 
-def _thrust_control_from_mee(
-    guidance: ContinuousGuidance,
-    chaser_mee: jax.Array,
-    target_mee: jax.Array,
-    max_accel_nd: jax.Array,
-) -> jax.Array:
-    """Compute the LVLH thrust acceleration in canonical units."""
-    state_type = guidance.state_type
-    law_chaser = _law_state(chaser_mee, state_type)
-    law_target = _law_state(target_mee, state_type)
-    return max_accel_nd * guidance.thrust_direction(law_chaser, law_target)
-
-
 def _dimensional_to_canonical_mee(
     state: jax.Array, state_type: str
 ) -> jax.Array:
@@ -245,6 +232,65 @@ def _trapezoid(values: np.ndarray, times: np.ndarray) -> float:
     if times.size < 2:
         return 0.0
     return float(np.trapezoid(values, times))
+
+
+def _trim_saved_samples(
+    ts: np.ndarray,
+    chaser: np.ndarray,
+    target: np.ndarray,
+    control: np.ndarray,
+    clf: np.ndarray,
+    result_code: int,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int
+]:
+    """
+    Trim diffrax padding and flag genuine nonfinite saved rows.
+
+    Diffrax pads ``SaveAt`` outputs with ``inf`` timestamps and values, and
+    its event handling replaces post-event samples with ``inf``. Those rows
+    are expected padding and do not change the solver status. A row with a
+    finite (or NaN) timestamp but a non-finite state/control/CLF is a genuine
+    nonfinite output: it is trimmed and forces ``_RESULT_NONFINITE``.
+    """
+    ts_arr = np.asarray(ts, dtype=float)
+    chaser_arr = np.asarray(chaser, dtype=float)
+    target_arr = np.asarray(target, dtype=float)
+    control_arr = np.asarray(control, dtype=float)
+    clf_arr = np.asarray(clf, dtype=float)
+
+    rows_finite = (
+        np.isfinite(ts_arr)
+        & np.all(np.isfinite(chaser_arr), axis=1)
+        & np.all(np.isfinite(target_arr), axis=1)
+        & np.all(np.isfinite(control_arr), axis=1)
+        & np.isfinite(clf_arr)
+    )
+    padding_rows = np.isinf(ts_arr) & (ts_arr > 0.0)
+    genuine_nonfinite = (~rows_finite) & (~padding_rows)
+    if np.any(genuine_nonfinite):
+        result_code = _RESULT_NONFINITE
+
+    bad_indices = np.flatnonzero(~rows_finite)
+    stop = int(bad_indices[0]) if bad_indices.size else ts_arr.size
+    if stop == 0:
+        empty_state = np.empty((0, 6), dtype=float)
+        return (
+            np.empty((0,), dtype=float),
+            empty_state,
+            empty_state,
+            np.empty((0, 3), dtype=float),
+            np.empty((0,), dtype=float),
+            result_code,
+        )
+    return (
+        ts_arr[:stop],
+        chaser_arr[:stop],
+        target_arr[:stop],
+        control_arr[:stop],
+        clf_arr[:stop],
+        result_code,
+    )
 
 
 def _make_result_metadata(
@@ -667,44 +713,33 @@ def propagate_continuous_guidance(
     n_accepted_i = int(np.asarray(n_accepted_steps))
     n_rejected_i = int(np.asarray(n_rejected_steps))
 
-    # Trim diffrax padding (inf) and any nonfinite prefix.
-    finite_rows = (
-        np.isfinite(ts_np)
-        & np.all(np.isfinite(chaser_np), axis=1)
-        & np.all(np.isfinite(target_np), axis=1)
-        & np.all(np.isfinite(control_np), axis=1)
-        & np.isfinite(clf_np)
+    # Trim diffrax padding (inf) and flag genuine nonfinite saved rows.
+    (
+        ts_np,
+        chaser_np,
+        target_np,
+        control_np,
+        clf_np,
+        code,
+    ) = _trim_saved_samples(
+        ts_np, chaser_np, target_np, control_np, clf_np, code
     )
-    bad_indices = np.flatnonzero(~finite_rows)
-    if bad_indices.size:
-        first_bad = int(bad_indices[0])
-        if first_bad == 0:
-            status = "nonfinite"
-            return _single_point_result(
-                initial_mee_nd,
-                target_mee_nd,
-                initial_clf,
-                metadata,
-                status=status,
-                n_steps=n_steps_i,
-                n_accepted_steps=n_accepted_i,
-                n_rejected_steps=n_rejected_i,
-            )
-        ts_np = ts_np[:first_bad]
-        chaser_np = chaser_np[:first_bad]
-        target_np = target_np[:first_bad]
-        control_np = control_np[:first_bad]
-        clf_np = clf_np[:first_bad]
-        # A solver-reported success/event with nonfinite rows before the
-        # expected adaptive-step output is a nonfinite failure rather than a
-        # valid trajectory. For SaveAt(steps=True) the expected finite prefix
-        # is the initial t0 sample plus one sample per accepted step.
-        if (
-            t_eval_s is None
-            and code in (_RESULT_MAX_TIME, _RESULT_CONVERGED)
-            and first_bad < n_accepted_i + 1
-        ):
-            code = _RESULT_NONFINITE
+    if ts_np.size == 0:
+        status = (
+            "nonfinite"
+            if code == _RESULT_NONFINITE
+            else _RESULT_NAMES[code]
+        )
+        return _single_point_result(
+            initial_mee_nd,
+            target_mee_nd,
+            initial_clf,
+            metadata,
+            status=status,
+            n_steps=n_steps_i,
+            n_accepted_steps=n_accepted_i,
+            n_rejected_steps=n_rejected_i,
+        )
 
     # Drop exact duplicate sample times (t1 save can coincide with t_eval).
     if ts_np.size > 1:

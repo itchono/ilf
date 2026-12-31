@@ -179,6 +179,15 @@ def test_summary_helpers_and_ratio_rules(comparison_module):
     assert summary_metrics["total_dv_ms"] == pytest.approx(5.0)
     assert summary_metrics["tof_s"] == pytest.approx(200.0)
 
+    failed_summary = module.discrete_summary(
+        sequence,
+        np.array([1e-2, 5e-7]),
+        conv_tol=1e-6,
+        propagation_status="max_steps",
+    )
+    assert failed_summary["converged"] is False
+    assert failed_summary["status"] == "max_steps"
+
     fake_result = SimpleNamespace(
         total_tof=3600.0,
         thrust_duration=3000.0,
@@ -195,6 +204,50 @@ def test_summary_helpers_and_ratio_rules(comparison_module):
     assert continuous_metrics["tof_h"] == pytest.approx(1.0)
     assert continuous_metrics["thrust_duration_s"] == pytest.approx(3000.0)
     assert continuous_metrics["n_steps"] == 7
+
+
+def test_j2_diagnostic_trajectories_from_impulse_states(comparison_module):
+    module = comparison_module
+    diag = SimpleNamespace(
+        impulse_times=np.array([3600.0, 7200.0]),
+        chaser_mee_initial=np.array([1.1, 0.0, 0.0, 0.1, 0.2, 0.3]),
+        chaser_mee_pre_impulse=np.array(
+            [
+                [1.101, 0.0, 0.0, 0.1, 0.2, 0.4],
+                [1.102, 0.0, 0.0, 0.1, 0.2, 0.5],
+            ]
+        ),
+        chaser_mee_post_impulse=np.array(
+            [
+                [1.1005, 0.0, 0.0, 0.1, 0.2, 0.4],
+                [1.1015, 0.0, 0.0, 0.1, 0.2, 0.5],
+            ]
+        ),
+        target_mee_initial=np.array([1.0, 0.0, 0.0, 0.1, 0.2, 0.3]),
+        target_mee_at_impulse=np.array(
+            [
+                [1.001, 0.0, 0.0, 0.1, 0.2, 0.4],
+                [1.002, 0.0, 0.0, 0.1, 0.2, 0.5],
+            ]
+        ),
+        j2_enabled=True,
+    )
+    trajectory, target = module.j2_diagnostic_trajectories(diag, "paper")
+    assert trajectory.state_type == "mee"
+    assert target.state_type == "mee"
+    assert trajectory.metadata["trajectory_source"] == (
+        "j2_diagnostics_impulse_states"
+    )
+    assert np.allclose(
+        trajectory.times, [0.0, 3600.0, 3600.0, 7200.0, 7200.0]
+    )
+    assert trajectory.states.shape == (5, 6)
+    assert np.allclose(
+        target.times, [0.0, 3600.0, 7200.0]
+    )
+    assert target.states.shape == (3, 6)
+    assert trajectory.states[0, 0] > 1.0e6
+    assert target.states[0, 0] > 1.0e6
 
 
 def test_write_csv_blank_ratio_and_columns(comparison_module, tmp_path):

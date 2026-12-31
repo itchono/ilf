@@ -20,9 +20,10 @@ Notes
   and no mass model.
 - When ``--j2`` is enabled, continuous and discrete simulations both include
   J2 and passively propagate the target under two-body + J2 dynamics. Discrete
-  trajectory plots between impulses use the two-body interpolation from
-  :meth:`ilf.sequence.ImpulseSequence.to_trajectory` (metrics come from the
-  simulated impulse sequence).
+  visual histories use piecewise impulse-epoch states from the J2 diagnostics
+  (not a dense J2 integration); metrics come from the simulated impulse
+  sequence. A failed discrete propagation is reported as a failure status and
+  is never counted as converged.
 - QLaw/IQLaw use zero deadband for these comparisons.
 """
 
@@ -43,7 +44,7 @@ from matplotlib import pyplot as plt
 
 from ilf.converters import keplerian_to_cartesian, keplerian_to_mee
 from ilf.guidance import CCM, ICCM, Ilgen, ImpIlgen, IQLaw, QLaw
-from ilf.nondim import MU_EARTH
+from ilf.nondim import LU, MU_EARTH
 from ilf.plotting import (
     FIG_LARGE,
     FIG_SMALL,
@@ -297,6 +298,63 @@ def run_continuous_case(
     )
 
 
+def _canonical_mee_to_si(states: Any) -> np.ndarray:
+    """Scale canonical MEE semi-major axes from LU to metres."""
+    arr = np.array(states, dtype=float, copy=True)
+    if arr.ndim >= 1:
+        arr[..., 0] *= float(LU)
+    return arr
+
+
+def j2_diagnostic_trajectories(
+    diagnostics: Any, case_name: str = ""
+) -> tuple[Trajectory, Trajectory]:
+    """Build piecewise MEE visual histories from J2 impulse diagnostics."""
+    impulse_times = np.asarray(diagnostics.impulse_times, dtype=float)
+    ch_init = _canonical_mee_to_si(diagnostics.chaser_mee_initial)
+    ch_pre = np.atleast_2d(
+        _canonical_mee_to_si(diagnostics.chaser_mee_pre_impulse)
+    )
+    ch_post = np.atleast_2d(
+        _canonical_mee_to_si(diagnostics.chaser_mee_post_impulse)
+    )
+    ch_times = [0.0]
+    ch_states = [ch_init]
+    for k in range(impulse_times.size):
+        ch_times.extend([float(impulse_times[k]), float(impulse_times[k])])
+        ch_states.extend([ch_pre[k], ch_post[k]])
+    metadata = {
+        "case": case_name,
+        "trajectory_source": "j2_diagnostics_impulse_states",
+        "note": (
+            "Piecewise impulse-epoch states from J2 diagnostics "
+            "(not dense J2 integration)."
+        ),
+        "j2_enabled": bool(getattr(diagnostics, "j2_enabled", True)),
+    }
+    trajectory = Trajectory(
+        times=np.asarray(ch_times, dtype=float),
+        states=np.asarray(ch_states, dtype=float),
+        state_type="mee",
+        metadata=metadata,
+    )
+    tg_init = _canonical_mee_to_si(diagnostics.target_mee_initial)
+    tg_imp = np.atleast_2d(
+        _canonical_mee_to_si(diagnostics.target_mee_at_impulse)
+    )
+    tg_times = np.concatenate([[0.0], impulse_times])
+    tg_states = np.vstack(
+        [tg_init[None, :], tg_imp[: impulse_times.size]]
+    )
+    target_trajectory = Trajectory(
+        times=tg_times,
+        states=tg_states,
+        state_type="mee",
+        metadata=metadata,
+    )
+    return trajectory, target_trajectory
+
+
 def run_discrete_case(
     law_key: str,
     case: CaseSpec,
@@ -311,6 +369,7 @@ def run_discrete_case(
     initial = state_for_law(case.kep_chaser, state_type)
     target = state_for_law(case.kep_target, state_type)
     propagation_status = "ok"
+    diagnostics = None
     if j2:
         sequence, clf_values, diagnostics = propagate_discrete_guidance_j2(
             guidance,
@@ -332,21 +391,41 @@ def run_discrete_case(
         )
 
     clf_np = np.asarray(clf_values, dtype=float)
-    converged = bool(clf_np[-1] <= conv_tol)
-    status = "converged" if converged else "max_steps"
-    trajectory = sequence.to_trajectory(n_samples=500)
-    target_rows = np.tile(target_mee_dim(case.kep_target), (len(trajectory.times), 1))
-    target_trajectory = Trajectory(
-        times=trajectory.times,
-        states=target_rows,
-        state_type="mee",
-        metadata={"case": case.name, "target_kep": case.kep_target},
-    )
+    if propagation_status == "ok":
+        converged = bool(clf_np[-1] <= conv_tol)
+        status = "converged" if converged else "max_steps"
+    else:
+        converged = False
+        status = propagation_status
+    if diagnostics is not None:
+        trajectory, target_trajectory = j2_diagnostic_trajectories(
+            diagnostics, case.name
+        )
+    else:
+        trajectory = sequence.to_trajectory(n_samples=500)
+        target_rows = np.tile(
+            target_mee_dim(case.kep_target), (len(trajectory.times), 1)
+        )
+        target_trajectory = Trajectory(
+            times=trajectory.times,
+            states=target_rows,
+            state_type="mee",
+            metadata={
+                "case": case.name,
+                "target_kep": case.kep_target,
+                "trajectory_source": "two_body_sequence_interpolation",
+            },
+        )
     impulse_times = np.asarray(sequence.impulse_times, dtype=float)
     clf_times = np.concatenate([[0.0], impulse_times])[: len(clf_np)]
     count = len(sequence)
     total_dv = float(sequence.total_dv) if count else 0.0
     total_tof = float(sequence.total_tof) if count else 0.0
+    trajectory_source = (
+        "j2_diagnostics_impulse_states"
+        if diagnostics is not None
+        else "two_body_sequence_interpolation"
+    )
     result = DiscreteResult(
         sequence=sequence,
         trajectory=trajectory,
@@ -366,6 +445,7 @@ def run_discrete_case(
             "law_key": law_key,
             "conv_tol": conv_tol,
             "j2": j2,
+            "trajectory_source": trajectory_source,
         },
     )
     return result, clf_np, propagation_status
@@ -405,10 +485,15 @@ def discrete_summary(
     count = len(sequence)
     total_dv = float(sequence.total_dv) if count else 0.0
     total_tof = float(sequence.total_tof) if count else 0.0
-    converged = bool(clf_np[-1] <= conv_tol)
+    if propagation_status == "ok":
+        converged = bool(clf_np[-1] <= conv_tol)
+        status = "converged" if converged else "max_steps"
+    else:
+        converged = False
+        status = propagation_status
     return {
         "converged": converged,
-        "status": "converged" if converged else "max_steps",
+        "status": status,
         "tof_s": total_tof,
         "tof_h": total_tof / 3600.0,
         "total_dv_ms": total_dv,
@@ -588,7 +673,11 @@ def save_pair_plots(
     """Save the standard comparison PDF plots for one case/law pair."""
     apply_style()
     continuous_law, discrete_law = LAW_PAIRS[law_key]
-    pair_title = f"{case_name}: {continuous_law}/{discrete_law}"
+    j2_enabled = bool(continuous_result.metadata.get("j2_enabled", False))
+    pair_title = (
+        f"{case_name}: {continuous_law}/{discrete_law}"
+        + (" (J2)" if j2_enabled else "")
+    )
     stem = f"{case_name}_{law_key}"
     paths: list[Path] = []
 
@@ -611,14 +700,18 @@ def save_pair_plots(
         plot_trajectory_3d(
             continuous_result.trajectory,
             target=continuous_result.target_trajectory,
-            title="Continuous",
+            title="Continuous" + (" (J2)" if j2_enabled else ""),
             ax=ax_continuous,
         )
         plot_trajectory_3d(
             discrete_result.trajectory,
             target=discrete_result.target_trajectory,
             impulses=discrete_result.sequence,
-            title="Impulsive",
+            title=(
+                "Impulsive (J2 diagnostic states)"
+                if j2_enabled
+                else "Impulsive"
+            ),
             ax=ax_discrete,
         )
         fig.suptitle(pair_title)
