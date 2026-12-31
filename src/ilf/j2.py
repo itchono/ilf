@@ -12,13 +12,20 @@ The MEE/LVLH acceleration and secular Keplerian rates are adapted from
 propagated with diffrax adaptive integration (:func:`propagate_j2`).
 """
 
-from typing import NamedTuple
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import diffrax as dfx
 import jax
 import jax.numpy as jnp
+import numpy as np
 
-from .nondim import LU
+from .nondim import LU, TU
+
+if TYPE_CHECKING:
+    from .trajectory import Trajectory
 
 J2_EARTH = 1.08262668e-3
 R_EARTH = 6378.137e3  # m, Earth equatorial radius
@@ -483,3 +490,243 @@ def propagate_j2(
         return jax.lax.cond(dt == 0.0, zero_branch, solve_branch, y0)
 
     return jax.lax.cond(valid, valid_branch, invalid_branch, cart0)
+
+
+def sample_j2_trajectory(
+    cart0: jax.Array | np.ndarray | Sequence[float],
+    times: jax.Array | np.ndarray | Sequence[float],
+    *,
+    impulse_times: jax.Array | np.ndarray | Sequence[float] | None = None,
+    impulse_vals: jax.Array | np.ndarray | None = None,
+    j2: float = J2_EARTH,
+    mu: float = 1.0,
+    r_body: float = R_EARTH / LU,
+    rtol: float = 1e-8,
+    atol: float = 1e-8,
+    max_steps: int = 4096,
+    solver: str = "Tsit5",
+    metadata: Mapping[str, Any] | None = None,
+) -> Trajectory:
+    """
+    Sample a J2-propagated trajectory at requested times in SI units.
+
+    This is the J2-aware trajectory sampler for plotting and verification.
+    It propagates the Cartesian state sequentially between requested sample
+    epochs with :func:`propagate_j2` (adaptive diffrax integration) rather
+    than using the analytic two-body
+    :meth:`ilf.sequence.ImpulseSequence.sample_trajectory`; no two-body
+    interpolation is used when J2 is enabled. Impulses are applied
+    instantaneously in the inertial frame at their epochs. At an exact
+    impulse epoch the returned state is the post-impulse state, matching
+    :meth:`ImpulseSequence.sample_trajectory`.
+
+    Parameters
+    ----------
+    cart0 : array-like, shape (6,)
+        Initial Cartesian state ``[x, y, z, vx, vy, vz]`` in metres and
+        metres per second.
+    times : array-like, shape (N,)
+        Non-negative, non-decreasing sample epochs in seconds.
+    impulse_times : array-like, shape (n,), optional
+        Non-negative, non-decreasing impulse epochs in seconds. Must be
+        provided together with ``impulse_vals`` when non-empty.
+    impulse_vals : array-like, shape (n, 3), optional
+        Inertial delta-v vectors in metres per second.
+    j2 : float, optional
+        J2 coefficient; ``0.0`` propagates pure two-body motion through the
+        same adaptive provider. Default is ``J2_EARTH``.
+    mu : float, optional
+        Canonical gravitational parameter passed to :func:`propagate_j2`.
+        Default is 1.0.
+    r_body : float, optional
+        Body equatorial radius in canonical length units. Default is
+        ``R_EARTH / LU``.
+    rtol, atol : float, optional
+        Adaptive relative and absolute tolerances. Default is 1e-8.
+    max_steps : int, optional
+        Maximum solver steps per propagated sample interval. Default is
+        4096.
+    solver : {"Tsit5", "Dopri5", "Dopri8", "Bosh3"}, optional
+        Diffrax explicit Runge-Kutta solver name. Default is ``"Tsit5"``.
+    metadata : mapping, optional
+        Extra metadata merged into the returned trajectory metadata.
+
+    Returns
+    -------
+    ilf.trajectory.Trajectory
+        Cartesian SI trajectory at ``times`` (seconds, metres, metres per
+        second). ``metadata["trajectory_source"]`` is
+        ``"j2_propagated_cartesian"`` and includes propagation statistics.
+
+    Raises
+    ------
+    ValueError
+        If inputs have invalid shapes, are non-finite, have negative or
+        decreasing times, or use an unknown solver.
+    RuntimeError
+        If any :func:`propagate_j2` call fails; the failing status is
+        reported explicitly rather than silently emitting an unpropagated
+        or NaN state.
+    """
+    from .trajectory import Trajectory
+
+    if solver not in _SOLVERS:
+        raise ValueError(
+            f"Unknown solver {solver!r}; expected one of {tuple(_SOLVERS)}."
+        )
+    if max_steps < 1:
+        raise ValueError("max_steps must be >= 1")
+    if rtol <= 0.0 or atol <= 0.0:
+        raise ValueError("rtol and atol must be > 0")
+    if mu <= 0.0:
+        raise ValueError("mu must be > 0")
+    if r_body <= 0.0:
+        raise ValueError("r_body must be > 0")
+    if not np.isfinite(float(j2)):
+        raise ValueError("j2 must be finite")
+
+    cart0_arr = np.asarray(cart0, dtype=float)
+    if cart0_arr.shape != (6,):
+        raise ValueError("cart0 must have shape (6,).")
+    if not np.all(np.isfinite(cart0_arr)):
+        raise ValueError("cart0 must be finite.")
+    if float(np.linalg.norm(cart0_arr[:3])) <= 0.0:
+        raise ValueError("cart0 position must be non-zero.")
+
+    times_arr = np.atleast_1d(np.asarray(times, dtype=float))
+    if times_arr.ndim != 1 or times_arr.size == 0:
+        raise ValueError("times must be a non-empty 1D array.")
+    if not np.all(np.isfinite(times_arr)):
+        raise ValueError("times must be finite.")
+    if np.any(times_arr < 0.0):
+        raise ValueError("times must be non-negative.")
+    if np.any(np.diff(times_arr) < 0.0):
+        raise ValueError("times must be non-decreasing.")
+
+    if impulse_times is None:
+        impulse_times_arr = np.zeros((0,), dtype=float)
+    else:
+        impulse_times_arr = np.atleast_1d(
+            np.asarray(impulse_times, dtype=float)
+        )
+    if impulse_vals is None:
+        impulse_vals_arr = np.zeros((0, 3), dtype=float)
+    else:
+        impulse_vals_arr = np.asarray(impulse_vals, dtype=float)
+
+    if impulse_times_arr.ndim != 1:
+        raise ValueError("impulse_times must be a 1D array.")
+    if impulse_times_arr.size == 0:
+        if impulse_vals_arr.size != 0:
+            raise ValueError(
+                "impulse_vals must be empty when impulse_times is empty."
+            )
+        impulse_vals_arr = np.zeros((0, 3), dtype=float)
+    else:
+        if impulse_vals_arr.shape != (impulse_times_arr.size, 3):
+            raise ValueError(
+                "impulse_vals must have shape (n, 3) matching impulse_times."
+            )
+        if not (
+            np.all(np.isfinite(impulse_times_arr))
+            and np.all(np.isfinite(impulse_vals_arr))
+        ):
+            raise ValueError("impulse_times and impulse_vals must be finite.")
+        if np.any(impulse_times_arr < 0.0):
+            raise ValueError("impulse_times must be non-negative.")
+        if np.any(np.diff(impulse_times_arr) < 0.0):
+            raise ValueError("impulse_times must be non-decreasing.")
+
+    lu = float(LU)
+    tu = float(TU)
+    cart0_nd = jnp.asarray(
+        np.concatenate(
+            [cart0_arr[:3] / lu, cart0_arr[3:] * tu / lu]
+        )
+    )
+    times_nd = times_arr / tu
+    impulse_times_nd = impulse_times_arr / tu
+    impulse_vals_nd = impulse_vals_arr * tu / lu
+
+    stats = {
+        "n_propagations": 0,
+        "total_solver_steps": 0,
+        "max_solver_steps": 0,
+        "total_rejected_steps": 0,
+    }
+
+    def _propagate(dt_nd: float, state_nd: jax.Array) -> jax.Array:
+        result = propagate_j2(
+            dt_nd,
+            state_nd,
+            j2=float(j2),
+            mu=float(mu),
+            r_body=float(r_body),
+            rtol=float(rtol),
+            atol=float(atol),
+            max_steps=int(max_steps),
+            solver=str(solver),
+        )
+        n_steps = int(result.n_steps)
+        n_rejected = int(result.n_rejected)
+        stats["n_propagations"] += 1
+        stats["total_solver_steps"] += n_steps
+        stats["max_solver_steps"] = max(stats["max_solver_steps"], n_steps)
+        stats["total_rejected_steps"] += n_rejected
+        if not bool(result.success):
+            raise RuntimeError(
+                "J2 trajectory propagation failed with status "
+                f"{result.status!r} (dt={dt_nd}, solver={solver}, "
+                f"rtol={rtol:g}, atol={atol:g}, max_steps={max_steps})."
+            )
+        return result.state
+
+    states_nd = np.empty((times_arr.size, 6), dtype=float)
+    current_t = 0.0
+    current_state = cart0_nd
+    impulse_idx = 0
+    n_impulses = impulse_times_nd.size
+
+    for idx, sample_t in enumerate(times_nd):
+        sample_t = float(sample_t)
+        while (
+            impulse_idx < n_impulses
+            and float(impulse_times_nd[impulse_idx]) <= sample_t
+        ):
+            impulse_t = float(impulse_times_nd[impulse_idx])
+            if impulse_t > current_t:
+                current_state = _propagate(impulse_t - current_t, current_state)
+                current_t = impulse_t
+            current_state = current_state.at[3:6].add(
+                jnp.asarray(impulse_vals_nd[impulse_idx])
+            )
+            impulse_idx += 1
+        if sample_t > current_t:
+            current_state = _propagate(sample_t - current_t, current_state)
+            current_t = sample_t
+        states_nd[idx] = np.asarray(current_state, dtype=float)
+
+    states_si = np.empty_like(states_nd)
+    states_si[:, :3] = states_nd[:, :3] * lu
+    states_si[:, 3:] = states_nd[:, 3:] * lu / tu
+    out_metadata: dict[str, Any] = {
+        "trajectory_source": "j2_propagated_cartesian",
+        "j2": float(j2),
+        "j2_active": bool(float(j2) != 0.0),
+        "solver": str(solver),
+        "rtol": float(rtol),
+        "atol": float(atol),
+        "max_steps": int(max_steps),
+        "n_propagations": int(stats["n_propagations"]),
+        "total_solver_steps": int(stats["total_solver_steps"]),
+        "max_solver_steps": int(stats["max_solver_steps"]),
+        "total_rejected_steps": int(stats["total_rejected_steps"]),
+    }
+    if metadata is not None:
+        out_metadata.update(dict(metadata))
+    return Trajectory(
+        times=times_arr,
+        states=states_si,
+        state_type="cartesian",
+        metadata=out_metadata,
+    )

@@ -206,48 +206,37 @@ def test_summary_helpers_and_ratio_rules(comparison_module):
     assert continuous_metrics["n_steps"] == 7
 
 
-def test_j2_diagnostic_trajectories_from_impulse_states(comparison_module):
+def test_run_discrete_case_j2_uses_j2_propagated_trajectories(comparison_module):
     module = comparison_module
-    diag = SimpleNamespace(
-        impulse_times=np.array([3600.0, 7200.0]),
-        chaser_mee_initial=np.array([1.1, 0.0, 0.0, 0.1, 0.2, 0.3]),
-        chaser_mee_pre_impulse=np.array(
-            [
-                [1.101, 0.0, 0.0, 0.1, 0.2, 0.4],
-                [1.102, 0.0, 0.0, 0.1, 0.2, 0.5],
-            ]
-        ),
-        chaser_mee_post_impulse=np.array(
-            [
-                [1.1005, 0.0, 0.0, 0.1, 0.2, 0.4],
-                [1.1015, 0.0, 0.0, 0.1, 0.2, 0.5],
-            ]
-        ),
-        target_mee_initial=np.array([1.0, 0.0, 0.0, 0.1, 0.2, 0.3]),
-        target_mee_at_impulse=np.array(
-            [
-                [1.001, 0.0, 0.0, 0.1, 0.2, 0.4],
-                [1.002, 0.0, 0.0, 0.1, 0.2, 0.5],
-            ]
-        ),
-        j2_enabled=True,
+    result, clf_values, propagation_status = module.run_discrete_case(
+        "ccm",
+        module.CASE_SPECS["paper"],
+        conv_tol=1e-6,
+        j2=True,
+        max_steps=1,
     )
-    trajectory, target = module.j2_diagnostic_trajectories(diag, "paper")
-    assert trajectory.state_type == "mee"
-    assert target.state_type == "mee"
-    assert trajectory.metadata["trajectory_source"] == (
-        "j2_diagnostics_impulse_states"
+    assert propagation_status == "ok"
+    assert np.asarray(clf_values).shape == (2,)
+    assert result.trajectory.state_type == "cartesian"
+    assert result.target_trajectory.state_type == "cartesian"
+    assert result.trajectory.metadata["trajectory_source"] == (
+        "j2_propagated_cartesian"
     )
-    assert np.allclose(
-        trajectory.times, [0.0, 3600.0, 3600.0, 7200.0, 7200.0]
+    assert result.target_trajectory.metadata["trajectory_source"] == (
+        "j2_propagated_cartesian"
     )
-    assert trajectory.states.shape == (5, 6)
-    assert np.allclose(
-        target.times, [0.0, 3600.0, 7200.0]
+    assert result.metadata["trajectory_source"] == "j2_propagated_cartesian"
+    assert result.metadata["j2"] is True
+    assert result.extras["propagation_status"] == "ok"
+    assert result.extras["j2_enabled"] is True
+    assert result.extras["chaser_cart_post_impulse"].shape == (1, 6)
+    assert result.trajectory.states.shape[0] == 500
+    assert not np.allclose(
+        result.target_trajectory.states[0],
+        result.target_trajectory.states[-1],
     )
-    assert target.states.shape == (3, 6)
-    assert trajectory.states[0, 0] > 1.0e6
-    assert target.states[0, 0] > 1.0e6
+    assert np.linalg.norm(result.trajectory.states[0, :3]) > 6.0e6
+    assert np.linalg.norm(result.target_trajectory.states[0, :3]) > 6.0e6
 
 
 def test_write_csv_blank_ratio_and_columns(comparison_module, tmp_path):

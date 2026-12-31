@@ -6,6 +6,15 @@ diffrax integration of the Cartesian two-body + J2 equations of motion
 (:func:`ilf.j2.propagate_j2`, Tsit5 by default). The original static-target
 simulator is left untouched.
 
+The returned :class:`ilf.trajectory.DiscreteResult` holds the dimensional
+impulse sequence, CLF history, and dense Cartesian SI chaser and target
+trajectories built with :func:`ilf.j2.sample_j2_trajectory` (adaptive J2
+propagation, never two-body interpolation). Per-impulse element and Cartesian
+states, propagation statuses, solver statistics, and configuration live in
+``extras`` and ``metadata`` in SI/radian units. By default the target is held
+fixed (static-target orbit transfer); pass ``propagate_target=True`` to
+propagate the target passively under the same two-body + J2 dynamics.
+
 Notes
 -----
 The guidance law's wait-time/effectivity scan still uses its own two-body
@@ -21,8 +30,6 @@ failure, and ``converged`` is false even if a CLF threshold would otherwise be
 satisfied. Attempted propagation statistics are still recorded.
 """
 
-from dataclasses import dataclass
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -30,7 +37,13 @@ import numpy as np
 import ilf.nondim as nd
 
 from ..guidance.framework import DiscreteGuidance
-from ..j2 import J2_EARTH, STATUS_MAX_STEPS, propagate_j2, status_name
+from ..j2 import (
+    J2_EARTH,
+    STATUS_MAX_STEPS,
+    propagate_j2,
+    sample_j2_trajectory,
+    status_name,
+)
 from ..sequence import ImpulseSequence
 from ..states import (
     apply_impulse,
@@ -39,105 +52,31 @@ from ..states import (
     to_cartesian,
     to_mee,
 )
+from ..trajectory import DiscreteResult, Trajectory
 
 
-@dataclass
-class J2Diagnostics:
-    """
-    Per-impulse diagnostics from the J2-enabled discrete guidance simulator.
+def _trajectory_times(total_tof: float, trajectory_samples: int) -> np.ndarray:
+    """Return sample epochs covering ``[0, total_tof]``."""
+    if total_tof > 0.0:
+        if trajectory_samples < 2:
+            raise ValueError("trajectory_samples must be >= 2 for positive ToF.")
+        return np.linspace(0.0, total_tof, int(trajectory_samples))
+    return np.array([0.0], dtype=float)
 
-    Times are dimensional seconds and states are nondimensional MEE (canonical
-    ``a`` in ``LU``, angles in radians) unless noted otherwise.
 
-    Attributes
-    ----------
-    impulse_times : np.ndarray
-        Cumulative impulse epochs in seconds, shape ``(n,)``.
-    chaser_mee_pre_impulse : np.ndarray
-        Chaser MEE after the wait and before the impulse at each step, shape
-        ``(n, 6)`` (canonical units).
-    chaser_mee_post_impulse : np.ndarray
-        Chaser MEE immediately after the impulse at each step, shape
-        ``(n, 6)`` (canonical units).
-    target_mee_at_impulse : np.ndarray
-        Target MEE at the impulse epoch (advanced over the wait when
-        ``propagate_target`` is true), shape ``(n, 6)`` (canonical units).
-    chaser_mee_initial : np.ndarray
-        Initial chaser MEE, shape ``(6,)`` (canonical units).
-    target_mee_initial : np.ndarray
-        Initial target MEE, shape ``(6,)`` (canonical units).
-    chaser_mee_final : np.ndarray
-        Final chaser MEE, shape ``(6,)`` (canonical units).
-    target_mee_final : np.ndarray
-        Final target MEE, shape ``(6,)`` (canonical units).
-    clf_before : np.ndarray
-        CLF at the start of each executed step, shape ``(n,)``.
-    clf_after : np.ndarray
-        CLF after each executed impulse against the target at the impulse
-        epoch, shape ``(n,)``.
-    final_clf : float
-        CLF at the final epoch against the final target.
-    converged : bool
-        Whether ``final_clf <= conv_tol`` and every propagation succeeded
-        (``propagation_status == "ok"``).
-    steps_executed : int
-        Number of successfully executed impulses ``n``. A failed propagation
-        stops active continuation and is not counted as an executed impulse.
-    total_tof : float
-        Total elapsed time of the successfully executed waits in seconds.
-    j2_enabled : bool
-        Whether J2 was enabled during propagation.
-    propagate_target : bool
-        Whether the target was propagated alongside the chaser.
-    j2_solver : str
-        Diffrax solver name used for the J2 propagations.
-    j2_rtol : float
-        Relative tolerance of the adaptive propagation controller.
-    j2_atol : float
-        Absolute tolerance of the adaptive propagation controller.
-    j2_max_steps : int
-        Maximum solver steps allowed per propagation call.
-    propagation_status : str
-        Aggregate propagation status: ``"ok"`` when every attempted
-        propagation succeeded (including ``dt_zero`` no-ops), otherwise the
-        most severe failure status (e.g. ``"max_steps"``, ``"nonfinite"``).
-    n_propagations : int
-        Number of ``propagate_j2`` calls attempted (chaser plus propagated
-        target per step, including failed attempts).
-    total_solver_steps : int
-        Sum of solver steps (accepted plus rejected) over all attempted
-        propagations.
-    max_solver_steps : int
-        Largest solver step count in any single propagation attempt.
-    total_rejected_steps : int
-        Sum of rejected solver steps over all attempted propagations.
-    """
+def _canonical_mee_to_si(states: jax.Array | np.ndarray) -> np.ndarray:
+    """Scale canonical MEE states (a in LU) to SI (a in metres)."""
+    arr = np.array(np.asarray(states, dtype=float), copy=True)
+    arr[..., 0] *= float(nd.LU)
+    return arr
 
-    impulse_times: np.ndarray
-    chaser_mee_pre_impulse: np.ndarray
-    chaser_mee_post_impulse: np.ndarray
-    target_mee_at_impulse: np.ndarray
-    chaser_mee_initial: np.ndarray
-    target_mee_initial: np.ndarray
-    chaser_mee_final: np.ndarray
-    target_mee_final: np.ndarray
-    clf_before: np.ndarray
-    clf_after: np.ndarray
-    final_clf: float
-    converged: bool
-    steps_executed: int
-    total_tof: float
-    j2_enabled: bool
-    propagate_target: bool
-    j2_solver: str
-    j2_rtol: float
-    j2_atol: float
-    j2_max_steps: int
-    propagation_status: str
-    n_propagations: int
-    total_solver_steps: int
-    max_solver_steps: int
-    total_rejected_steps: int
+
+def _canonical_cart_to_si(states: jax.Array | np.ndarray) -> np.ndarray:
+    """Scale canonical Cartesian states (LU, LU/TU) to SI (m, m/s)."""
+    arr = np.array(np.asarray(states, dtype=float), copy=True)
+    arr[..., :3] *= float(nd.LU)
+    arr[..., 3:6] *= float(nd.LU) / float(nd.TU)
+    return arr
 
 
 def propagate_discrete_guidance_j2(
@@ -151,8 +90,9 @@ def propagate_discrete_guidance_j2(
     j2_atol: float = 1e-8,
     j2_max_steps: int = 4096,
     j2_solver: str = "Tsit5",
-    propagate_target: bool = True,
-) -> tuple[ImpulseSequence, jax.Array, J2Diagnostics]:
+    propagate_target: bool = False,
+    trajectory_samples: int = 500,
+) -> DiscreteResult:
     """
     Propagate a discrete guidance law with two-body + J2 between impulses.
 
@@ -162,9 +102,9 @@ def propagate_discrete_guidance_j2(
     simulator, states are canonical and the chaser moves under two-body + J2
     (or pure two-body when ``j2_enabled`` is false). Between impulses the wait
     is chosen by the guidance law using its existing two-body effectivity
-    method; both chaser and (by default) target are then propagated over that
-    wait with adaptive diffrax integration, and the impulse is computed
-    against the target state at the impulse epoch.
+    method; both chaser and (when ``propagate_target`` is true) target are
+    then propagated over that wait with adaptive diffrax integration, and the
+    impulse is computed against the target state at the impulse epoch.
 
     The loop stops when the CLF at the start of a step is at most ``conv_tol``
     or after ``max_steps`` impulses, mirroring ``pdg_jit``.
@@ -198,18 +138,23 @@ def propagate_discrete_guidance_j2(
         ``"Tsit5"``.
     propagate_target : bool, optional
         Propagate the target passively alongside the chaser when true. When
-        false the target state is held fixed (static-target behavior matching
-        the original ``pdg_jit``). Default is True.
+        false (default) the target state is held fixed (static-target
+        behavior matching the original ``pdg_jit``).
+    trajectory_samples : int, optional
+        Number of dense chaser/target trajectory samples across the run.
+        Default is 500.
 
     Returns
     -------
-    ImpulseSequence
-        Trimmed impulse sequence in dimensional units.
-    jax.Array
-        CLF values of length ``len(sequence) + 1``: the initial CLF, followed
-        by the post-impulse CLF for each executed step.
-    J2Diagnostics
-        Per-impulse element, CLF, timing, and solver diagnostics.
+    DiscreteResult
+        Result with the trimmed dimensional ``sequence``, Cartesian SI chaser
+        ``trajectory`` and ``target_trajectory``, ``clf_values`` of length
+        ``len(sequence) + 1`` (initial CLF followed by the post-impulse CLF
+        for each executed step), and ``extras``/``metadata`` holding
+        SI/radian per-impulse states, target states, convergence, propagation
+        status, solver statistics, and configuration. ``trajectory`` is
+        sampled with :func:`ilf.j2.sample_j2_trajectory`; a fixed target has a
+        constant ``target_trajectory`` while a moving target is J2-propagated.
     """
     if max_steps < 1:
         raise ValueError("max_steps must be >= 1")
@@ -217,6 +162,8 @@ def propagate_discrete_guidance_j2(
         raise ValueError("j2_max_steps must be >= 1")
     if j2_rtol <= 0.0 or j2_atol <= 0.0:
         raise ValueError("j2_rtol and j2_atol must be > 0")
+    if trajectory_samples < 2:
+        raise ValueError("trajectory_samples must be >= 2")
 
     j2_coeff = J2_EARTH if j2_enabled else 0.0
     (
@@ -233,6 +180,13 @@ def propagate_discrete_guidance_j2(
         tg_mee_initial,
         ch_mee_final,
         tg_mee_final,
+        ch_cart_pre,
+        ch_cart_post,
+        tg_cart_imp,
+        ch_cart_initial,
+        tg_cart_initial,
+        ch_cart_final,
+        tg_cart_final,
         clf_before,
         initial_clf,
         final_clf,
@@ -277,42 +231,14 @@ def propagate_discrete_guidance_j2(
     wait_times_np = np.asarray(wait_times_nd)[:n]
     impulse_times = np.cumsum(wait_times_np) * float(nd.TU)
     impulse_vals = np.asarray(delta_vs_nd)[:n] * float(nd.LU / nd.TU)
+    clf_before_np = np.asarray(clf_before)[:n]
     clf_after_np = np.asarray(clf_after)[:n]
-    clf_values = jnp.concatenate(
-        [
-            jnp.asarray([np.asarray(initial_clf)]),
-            jnp.asarray(clf_after_np),
-        ]
-    )
-
-    diagnostics = J2Diagnostics(
-        impulse_times=np.asarray(impulse_times),
-        chaser_mee_pre_impulse=np.asarray(ch_mee_pre)[:n],
-        chaser_mee_post_impulse=np.asarray(ch_mee_post)[:n],
-        target_mee_at_impulse=np.asarray(tg_mee_imp)[:n],
-        chaser_mee_initial=np.asarray(ch_mee_initial),
-        target_mee_initial=np.asarray(tg_mee_initial),
-        chaser_mee_final=np.asarray(ch_mee_final),
-        target_mee_final=np.asarray(tg_mee_final),
-        clf_before=np.asarray(clf_before)[:n],
-        clf_after=clf_after_np,
-        final_clf=float(final_clf),
-        converged=bool(
-            float(final_clf) <= conv_tol and propagation_status == "ok"
-        ),
-        steps_executed=n,
-        total_tof=float(np.sum(wait_times_np) * float(nd.TU)),
-        j2_enabled=bool(j2_enabled),
-        propagate_target=bool(propagate_target),
-        j2_solver=str(j2_solver),
-        j2_rtol=float(j2_rtol),
-        j2_atol=float(j2_atol),
-        j2_max_steps=int(j2_max_steps),
-        propagation_status=propagation_status,
-        n_propagations=n_propagations,
-        total_solver_steps=total_solver_steps,
-        max_solver_steps=max_solver_steps,
-        total_rejected_steps=total_rejected_steps,
+    initial_clf_np = np.atleast_1d(np.asarray(initial_clf))
+    clf_values = np.concatenate([initial_clf_np, clf_after_np])
+    final_clf_value = float(final_clf)
+    total_tof = float(impulse_times[-1]) if n > 0 else 0.0
+    converged = bool(
+        final_clf_value <= conv_tol and propagation_status == "ok"
     )
 
     sequence = ImpulseSequence(
@@ -322,7 +248,132 @@ def propagate_discrete_guidance_j2(
         impulse_vals=jnp.asarray(impulse_vals),
         mu=nd.MU_EARTH,
     )
-    return sequence, clf_values, diagnostics
+
+    trajectory_times = _trajectory_times(total_tof, trajectory_samples)
+    ch_cart_initial_si = _canonical_cart_to_si(ch_cart_initial)
+    chaser_trajectory = sample_j2_trajectory(
+        ch_cart_initial_si,
+        trajectory_times,
+        impulse_times=impulse_times,
+        impulse_vals=impulse_vals,
+        j2=j2_coeff,
+        rtol=j2_rtol,
+        atol=j2_atol,
+        max_steps=j2_max_steps,
+        solver=j2_solver,
+        metadata={
+            "j2_enabled": bool(j2_enabled),
+            "propagate_target": bool(propagate_target),
+            "trajectory_source": "j2_propagated_cartesian",
+        },
+    )
+
+    target_cart_initial_si = _canonical_cart_to_si(tg_cart_initial)
+    if propagate_target:
+        target_trajectory = sample_j2_trajectory(
+            target_cart_initial_si,
+            trajectory_times,
+            j2=j2_coeff,
+            rtol=j2_rtol,
+            atol=j2_atol,
+            max_steps=j2_max_steps,
+            solver=j2_solver,
+            metadata={
+                "j2_enabled": bool(j2_enabled),
+                "propagate_target": True,
+                "trajectory_source": "j2_propagated_cartesian",
+            },
+        )
+        target_trajectory_source = "j2_propagated_cartesian"
+    else:
+        target_trajectory = Trajectory(
+            times=trajectory_times,
+            states=np.tile(
+                target_cart_initial_si, (trajectory_times.size, 1)
+            ),
+            state_type="cartesian",
+            metadata={
+                "j2_enabled": bool(j2_enabled),
+                "propagate_target": False,
+                "trajectory_source": "fixed_target",
+            },
+        )
+        target_trajectory_source = "fixed_target"
+
+    ch_cart_pre_si = _canonical_cart_to_si(np.asarray(ch_cart_pre)[:n])
+    ch_cart_post_si = _canonical_cart_to_si(np.asarray(ch_cart_post)[:n])
+    tg_cart_imp_si = _canonical_cart_to_si(np.asarray(tg_cart_imp)[:n])
+    ch_mee_initial_si = _canonical_mee_to_si(ch_mee_initial)
+    tg_mee_initial_si = _canonical_mee_to_si(tg_mee_initial)
+    ch_mee_pre_si = _canonical_mee_to_si(np.asarray(ch_mee_pre)[:n])
+    ch_mee_post_si = _canonical_mee_to_si(np.asarray(ch_mee_post)[:n])
+    tg_mee_imp_si = _canonical_mee_to_si(np.asarray(tg_mee_imp)[:n])
+    ch_mee_final_si = _canonical_mee_to_si(ch_mee_final)
+    tg_mee_final_si = _canonical_mee_to_si(tg_mee_final)
+    ch_cart_final_si = _canonical_cart_to_si(ch_cart_final)
+    tg_cart_final_si = _canonical_cart_to_si(tg_cart_final)
+
+    extras = {
+        "impulse_times": np.asarray(impulse_times, dtype=float),
+        "chaser_mee_initial": ch_mee_initial_si,
+        "target_mee_initial": tg_mee_initial_si,
+        "chaser_mee_pre_impulse": ch_mee_pre_si,
+        "chaser_mee_post_impulse": ch_mee_post_si,
+        "target_mee_at_impulse": tg_mee_imp_si,
+        "chaser_mee_final": ch_mee_final_si,
+        "target_mee_final": tg_mee_final_si,
+        "chaser_cart_initial": ch_cart_initial_si,
+        "target_cart_initial": target_cart_initial_si,
+        "chaser_cart_pre_impulse": ch_cart_pre_si,
+        "chaser_cart_post_impulse": ch_cart_post_si,
+        "target_cart_at_impulse": tg_cart_imp_si,
+        "chaser_cart_final": ch_cart_final_si,
+        "target_cart_final": tg_cart_final_si,
+        "clf_before": clf_before_np,
+        "clf_after": clf_after_np,
+        "final_clf": final_clf_value,
+        "converged": converged,
+        "steps_executed": n,
+        "total_tof": total_tof,
+        "j2_enabled": bool(j2_enabled),
+        "propagate_target": bool(propagate_target),
+        "j2_solver": str(j2_solver),
+        "j2_rtol": float(j2_rtol),
+        "j2_atol": float(j2_atol),
+        "j2_max_steps": int(j2_max_steps),
+        "propagation_status": propagation_status,
+        "n_propagations": n_propagations,
+        "total_solver_steps": total_solver_steps,
+        "max_solver_steps": max_solver_steps,
+        "total_rejected_steps": total_rejected_steps,
+    }
+    metadata = {
+        "conv_tol": float(conv_tol),
+        "max_steps": int(max_steps),
+        "final_clf": final_clf_value,
+        "converged": converged,
+        "steps_executed": n,
+        "j2_enabled": bool(j2_enabled),
+        "propagate_target": bool(propagate_target),
+        "j2_solver": str(j2_solver),
+        "j2_rtol": float(j2_rtol),
+        "j2_atol": float(j2_atol),
+        "j2_max_steps": int(j2_max_steps),
+        "propagation_status": propagation_status,
+        "state_type": guidance.state_type,
+        "mu": float(nd.MU_EARTH),
+        "trajectory_source": "j2_propagated_cartesian",
+        "target_trajectory_source": target_trajectory_source,
+        "trajectory_samples": int(trajectory_samples),
+    }
+    return DiscreteResult(
+        sequence=sequence,
+        trajectory=chaser_trajectory,
+        target_trajectory=target_trajectory,
+        clf_values=clf_values,
+        extras=extras,
+        metadata=metadata,
+    )
 
 
 @jax.jit(
@@ -428,6 +479,9 @@ def _j2_pdg_jit(
                     to_mee(maneuver_state, state_type),
                     to_mee(new_state, state_type),
                     to_mee(maneuver_target, state_type),
+                    to_cartesian(maneuver_state, state_type),
+                    to_cartesian(new_state, state_type),
+                    to_cartesian(maneuver_target, state_type),
                     curr_clf,
                     step_status_code,
                     n_prop,
@@ -446,6 +500,9 @@ def _j2_pdg_jit(
                 # carry so subsequent scan iterations take the noop branch,
                 # while retaining the attempted propagation status/stats.
                 state_c_mee = to_mee(state_c, state_type)
+                state_c_cart = to_cartesian(state_c, state_type)
+                target_c_mee = to_mee(target_c, state_type)
+                target_c_cart = to_cartesian(target_c, state_type)
                 outputs = (
                     jnp.asarray(0.0),
                     jnp.zeros(3),
@@ -453,7 +510,10 @@ def _j2_pdg_jit(
                     jnp.asarray(False),
                     state_c_mee,
                     state_c_mee,
-                    tg_mee_before,
+                    target_c_mee,
+                    state_c_cart,
+                    state_c_cart,
+                    target_c_cart,
                     curr_clf,
                     step_status_code,
                     n_prop,
@@ -482,6 +542,9 @@ def _j2_pdg_jit(
                 zeros6,
                 zeros6,
                 tg_mee_before,
+                zeros6,
+                zeros6,
+                zeros6,
                 curr_clf,
                 zero_i32,
                 zero_i32,
@@ -507,6 +570,9 @@ def _j2_pdg_jit(
         ch_mee_pre,
         ch_mee_post,
         tg_mee_imp,
+        ch_cart_pre,
+        ch_cart_post,
+        tg_cart_imp,
         clf_before,
         step_status_codes,
         step_n_propagations,
@@ -522,6 +588,10 @@ def _j2_pdg_jit(
     tg_mee_initial = to_mee(target_state_nd, state_type)
     ch_mee_final = to_mee(final_state_nd, state_type)
     tg_mee_final = to_mee(final_target_nd, state_type)
+    ch_cart_initial = to_cartesian(initial_state_nd, state_type)
+    tg_cart_initial = to_cartesian(target_state_nd, state_type)
+    ch_cart_final = to_cartesian(final_state_nd, state_type)
+    tg_cart_final = to_cartesian(final_target_nd, state_type)
 
     cart0 = to_cartesian(initial_state, state_type, mu=nd.MU_EARTH)
     r0 = cart0[:3]
@@ -541,6 +611,13 @@ def _j2_pdg_jit(
         tg_mee_initial,
         ch_mee_final,
         tg_mee_final,
+        ch_cart_pre,
+        ch_cart_post,
+        tg_cart_imp,
+        ch_cart_initial,
+        tg_cart_initial,
+        ch_cart_final,
+        tg_cart_final,
         clf_before,
         initial_clf,
         final_clf,

@@ -1,5 +1,6 @@
 """Tests for canonical J2 dynamics, secular rates, and J2-enabled propagation."""
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -31,8 +32,9 @@ from ilf.j2 import (
     kep_secular_j2,
     mee_j2_lvlh,
     propagate_j2,
+    sample_j2_trajectory,
 )
-from ilf.nondim import LU
+from ilf.nondim import LU, TU
 from ilf.orbit import propagate_lagrange_cart
 from ilf.sim import propagate_discrete_guidance, propagate_discrete_guidance_j2
 
@@ -56,6 +58,22 @@ def _paper_iqlaw() -> IQLaw:
 
 def _wrap_pi(angle: float) -> float:
     return (angle + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def _cart_nd_to_si(cart: np.ndarray) -> np.ndarray:
+    """Convert a canonical Cartesian state to SI with ILF units."""
+    arr = np.asarray(cart, dtype=float)
+    return np.concatenate(
+        [arr[:3] * float(LU), arr[3:] * float(LU) / float(TU)]
+    )
+
+
+def _cart_si_to_nd(cart: np.ndarray) -> np.ndarray:
+    """Convert an SI Cartesian state to canonical with ILF units."""
+    arr = np.asarray(cart, dtype=float)
+    return np.concatenate(
+        [arr[:3] / float(LU), arr[3:] * float(TU) / float(LU)]
+    )
 
 
 R_BODY_ND = R_EARTH / LU
@@ -427,7 +445,7 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
     seq_ref, clf_ref = propagate_discrete_guidance(
         guidance, mee0, meet, conv_tol=1e-6, max_steps=1
     )
-    seq_j2, clf_j2, diag = propagate_discrete_guidance_j2(
+    result = propagate_discrete_guidance_j2(
         guidance,
         mee0,
         meet,
@@ -438,6 +456,8 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         j2_atol=1e-10,
         propagate_target=False,
     )
+    seq_j2 = result.sequence
+    extras = result.extras
 
     assert len(seq_ref) == len(seq_j2) == 1
     assert np.allclose(
@@ -454,26 +474,83 @@ def test_j2_sim_no_j2_fixed_target_matches_existing_one_step():
         rtol=1e-6,
         atol=1e-9,
     )
-    assert np.allclose(np.asarray(clf_j2), np.asarray(clf_ref), rtol=1e-5, atol=1e-12)
-    assert diag.steps_executed == 1
-    assert diag.converged is False
-    assert not diag.j2_enabled
-    assert not diag.propagate_target
-    assert diag.j2_solver == "Tsit5"
-    assert diag.j2_rtol == 1e-10
-    assert diag.j2_atol == 1e-10
-    assert diag.j2_max_steps == 4096
-    assert diag.propagation_status == "ok"
-    assert diag.n_propagations == 1
-    assert diag.total_solver_steps > 0
-    assert diag.max_solver_steps == diag.total_solver_steps
-    assert diag.total_rejected_steps >= 0
+    assert np.allclose(
+        np.asarray(result.clf_values),
+        np.asarray(clf_ref),
+        rtol=1e-5,
+        atol=1e-12,
+    )
+    assert extras["steps_executed"] == 1
+    assert extras["converged"] is False
+    assert not extras["j2_enabled"]
+    assert not extras["propagate_target"]
+    assert extras["j2_solver"] == "Tsit5"
+    assert extras["j2_rtol"] == 1e-10
+    assert extras["j2_atol"] == 1e-10
+    assert extras["j2_max_steps"] == 4096
+    assert extras["propagation_status"] == "ok"
+    assert extras["n_propagations"] == 1
+    assert extras["total_solver_steps"] > 0
+    assert extras["max_solver_steps"] == extras["total_solver_steps"]
+    assert extras["total_rejected_steps"] >= 0
+    # Public result containers are Cartesian SI and diagnostics are SI/rad.
+    assert result.trajectory.state_type == "cartesian"
+    assert result.target_trajectory.state_type == "cartesian"
+    assert result.trajectory.states.shape[1] == 6
+    assert extras["chaser_mee_initial"][0] > 1.0e6
+    assert extras["chaser_cart_initial"][:3].shape == (3,)
+
+
+def test_j2_sim_default_is_fixed_target():
+    mee0 = keplerian_to_mee(KEP0_CHASER)
+    meet = keplerian_to_mee(KEP0_TARGET)
+    default = propagate_discrete_guidance_j2(
+        _paper_iqlaw(), mee0, meet, conv_tol=1e-6, max_steps=1
+    )
+    explicit = propagate_discrete_guidance_j2(
+        _paper_iqlaw(),
+        mee0,
+        meet,
+        conv_tol=1e-6,
+        max_steps=1,
+        propagate_target=False,
+    )
+    assert default.extras["propagate_target"] is False
+    assert default.metadata["propagate_target"] is False
+    assert default.metadata["target_trajectory_source"] == "fixed_target"
+    assert (
+        default.target_trajectory.metadata["trajectory_source"]
+        == "fixed_target"
+    )
+    assert np.allclose(
+        default.target_trajectory.states,
+        np.broadcast_to(
+            default.target_trajectory.states[0],
+            default.target_trajectory.states.shape,
+        ),
+    )
+    assert np.array_equal(
+        default.extras["target_mee_final"],
+        default.extras["target_mee_initial"],
+    )
+    assert np.allclose(
+        np.asarray(default.sequence.impulse_vals),
+        np.asarray(explicit.sequence.impulse_vals),
+    )
+    assert default.trajectory.metadata["trajectory_source"] == (
+        "j2_propagated_cartesian"
+    )
+    assert default.trajectory.states.shape[0] == 500
+    assert default.trajectory.times[0] == 0.0
+    assert default.trajectory.times[-1] == pytest.approx(
+        float(default.sequence.impulse_times[-1])
+    )
 
 
 def test_j2_sim_two_body_target_moves_with_elements_constant():
     mee0 = keplerian_to_mee(KEP0_CHASER)
     meet = keplerian_to_mee(KEP0_TARGET)
-    seq, _, diag = propagate_discrete_guidance_j2(
+    result = propagate_discrete_guidance_j2(
         _paper_iqlaw(),
         mee0,
         meet,
@@ -484,24 +561,35 @@ def test_j2_sim_two_body_target_moves_with_elements_constant():
         j2_atol=1e-10,
         propagate_target=True,
     )
+    extras = result.extras
 
-    assert len(seq) == 1
-    target_imp = diag.target_mee_at_impulse[0]
+    assert len(result.sequence) == 1
+    target_imp = extras["target_mee_at_impulse"][0]
     # Tight propagator tolerances keep the original constant-element bound.
     assert np.allclose(
-        target_imp[:5], diag.target_mee_initial[:5], rtol=1e-6, atol=1e-8
+        target_imp[:5], extras["target_mee_initial"][:5], rtol=1e-6, atol=1e-8
     )
-    delta_L = _wrap_pi(target_imp[5] - diag.target_mee_initial[5])
+    delta_L = _wrap_pi(target_imp[5] - extras["target_mee_initial"][5])
     assert abs(delta_L) > 1e-4
-    assert diag.propagate_target
-    assert diag.propagation_status == "ok"
-    assert diag.n_propagations == 2
+    assert extras["propagate_target"]
+    assert extras["propagation_status"] == "ok"
+    assert extras["n_propagations"] == 2
+    assert result.metadata["target_trajectory_source"] == (
+        "j2_propagated_cartesian"
+    )
+    assert result.target_trajectory.metadata["trajectory_source"] == (
+        "j2_propagated_cartesian"
+    )
+    assert not np.allclose(
+        result.target_trajectory.states[0],
+        result.target_trajectory.states[-1],
+    )
 
 
 def test_j2_sim_fixed_target_keeps_target_constant_with_j2():
     mee0 = keplerian_to_mee(KEP0_CHASER)
     meet = keplerian_to_mee(KEP0_TARGET)
-    seq, clf, diag = propagate_discrete_guidance_j2(
+    result = propagate_discrete_guidance_j2(
         _paper_iqlaw(),
         mee0,
         meet,
@@ -510,23 +598,33 @@ def test_j2_sim_fixed_target_keeps_target_constant_with_j2():
         j2_enabled=True,
         propagate_target=False,
     )
-    assert diag.steps_executed == len(seq) == 2
-    assert clf.shape == (3,)
-    assert np.isfinite(np.asarray(clf)).all()
-    assert np.array_equal(diag.target_mee_final, diag.target_mee_initial)
-    assert np.all(
-        np.asarray(diag.target_mee_at_impulse)
-        == np.broadcast_to(diag.target_mee_initial, (2, 6))
+    extras = result.extras
+    assert extras["steps_executed"] == len(result.sequence) == 2
+    assert result.clf_values.shape == (3,)
+    assert np.isfinite(np.asarray(result.clf_values)).all()
+    assert np.array_equal(
+        extras["target_mee_final"], extras["target_mee_initial"]
     )
-    assert diag.propagation_status == "ok"
-    assert diag.n_propagations == 2
-    assert diag.total_solver_steps > 0
+    assert np.all(
+        np.asarray(extras["target_mee_at_impulse"])
+        == np.broadcast_to(extras["target_mee_initial"], (2, 6))
+    )
+    assert extras["propagation_status"] == "ok"
+    assert extras["n_propagations"] == 2
+    assert extras["total_solver_steps"] > 0
+    assert np.allclose(
+        result.target_trajectory.states,
+        np.broadcast_to(
+            result.target_trajectory.states[0],
+            result.target_trajectory.states.shape,
+        ),
+    )
 
 
-def test_j2_sim_smoke_j2_enabled_and_target_drifts():
+def test_j2_sim_smoke_j2_enabled_and_target_moves():
     mee0 = keplerian_to_mee(KEP0_CHASER)
     meet = keplerian_to_mee(KEP0_TARGET)
-    seq, clf, diag = propagate_discrete_guidance_j2(
+    result = propagate_discrete_guidance_j2(
         _paper_iqlaw(),
         mee0,
         meet,
@@ -535,25 +633,55 @@ def test_j2_sim_smoke_j2_enabled_and_target_drifts():
         j2_enabled=True,
         propagate_target=True,
     )
-    assert diag.steps_executed == len(seq) == 2
-    assert clf.shape == (3,)
+    seq = result.sequence
+    extras = result.extras
+    assert extras["steps_executed"] == len(seq) == 2
+    assert result.clf_values.shape == (3,)
     assert np.asarray(seq.impulse_vals).shape == (2, 3)
-    assert np.isfinite(np.asarray(clf)).all()
+    assert np.isfinite(np.asarray(result.clf_values)).all()
     assert np.isfinite(np.asarray(seq.impulse_vals)).all()
-    assert diag.chaser_mee_pre_impulse.shape == (2, 6)
-    assert diag.chaser_mee_post_impulse.shape == (2, 6)
-    assert diag.target_mee_at_impulse.shape == (2, 6)
-    assert diag.clf_before.shape == (2,)
-    assert diag.clf_after.shape == (2,)
-    assert diag.total_tof == pytest.approx(float(seq.impulse_times[-1]), rel=1e-12)
-    assert diag.propagation_status == "ok"
-    assert diag.n_propagations == 4
-    assert diag.total_solver_steps > 0
-    assert 0 < diag.max_solver_steps <= diag.total_solver_steps
-    assert diag.total_rejected_steps >= 0
-    # Target drifts secularly under J2 (not just true longitude).
-    drift = np.max(np.abs(diag.target_mee_final[:5] - diag.target_mee_initial[:5]))
+    assert extras["chaser_mee_pre_impulse"].shape == (2, 6)
+    assert extras["chaser_mee_post_impulse"].shape == (2, 6)
+    assert extras["target_mee_at_impulse"].shape == (2, 6)
+    assert extras["chaser_cart_pre_impulse"].shape == (2, 6)
+    assert extras["chaser_cart_post_impulse"].shape == (2, 6)
+    assert extras["target_cart_at_impulse"].shape == (2, 6)
+    assert extras["clf_before"].shape == (2,)
+    assert extras["clf_after"].shape == (2,)
+    assert extras["total_tof"] == pytest.approx(
+        float(seq.impulse_times[-1]), rel=1e-12
+    )
+    assert extras["propagation_status"] == "ok"
+    assert extras["n_propagations"] == 4
+    assert extras["total_solver_steps"] > 0
+    assert 0 < extras["max_solver_steps"] <= extras["total_solver_steps"]
+    assert extras["total_rejected_steps"] >= 0
+    assert result.trajectory.metadata["propagate_target"] is True
+    assert result.target_trajectory.metadata["propagate_target"] is True
+    # Target drifts under J2 and moves along its orbit (dense J2 history).
+    drift = np.max(
+        np.abs(
+            extras["target_mee_final"][:5] - extras["target_mee_initial"][:5]
+        )
+    )
     assert drift > 1e-6
+    assert not np.allclose(
+        result.target_trajectory.states[0],
+        result.target_trajectory.states[-1],
+    )
+    # Dense trajectory final state agrees with the simulator's final state.
+    assert np.allclose(
+        result.trajectory.states[-1],
+        extras["chaser_cart_final"],
+        rtol=1e-6,
+        atol=1e-3,
+    )
+    assert np.allclose(
+        result.target_trajectory.states[-1],
+        extras["target_cart_final"],
+        rtol=1e-6,
+        atol=1e-3,
+    )
 
 
 def test_j2_sim_j2_toggle_changes_trajectory():
@@ -564,31 +692,77 @@ def test_j2_sim_j2_toggle_changes_trajectory():
         "max_steps": 2,
         "propagate_target": True,
     }
-    seq_off, _, diag_off = propagate_discrete_guidance_j2(
+    off = propagate_discrete_guidance_j2(
         _paper_iqlaw(), mee0, meet, j2_enabled=False, **kwargs
     )
-    seq_on, _, diag_on = propagate_discrete_guidance_j2(
+    on = propagate_discrete_guidance_j2(
         _paper_iqlaw(), mee0, meet, j2_enabled=True, **kwargs
     )
-    assert np.isfinite(np.asarray(diag_on.chaser_mee_pre_impulse)).all()
+    assert np.isfinite(on.extras["chaser_mee_pre_impulse"]).all()
     assert not np.allclose(
-        diag_on.chaser_mee_pre_impulse,
-        diag_off.chaser_mee_pre_impulse,
+        on.extras["chaser_mee_pre_impulse"],
+        off.extras["chaser_mee_pre_impulse"],
         rtol=1e-6,
         atol=1e-8,
     )
     assert not np.allclose(
-        np.asarray(seq_on.impulse_vals),
-        np.asarray(seq_off.impulse_vals),
+        np.asarray(on.sequence.impulse_vals),
+        np.asarray(off.sequence.impulse_vals),
         rtol=1e-6,
         atol=1e-6,
     )
+    assert not np.allclose(
+        on.trajectory.states,
+        off.trajectory.states,
+        rtol=1e-6,
+        atol=1e-3,
+    )
+
+
+def test_j2_sim_j2off_trajectory_matches_two_body_sequence():
+    mee0 = keplerian_to_mee(KEP0_CHASER)
+    meet = keplerian_to_mee(KEP0_TARGET)
+    result = propagate_discrete_guidance_j2(
+        _paper_iqlaw(),
+        mee0,
+        meet,
+        conv_tol=1e-6,
+        max_steps=1,
+        j2_enabled=False,
+        j2_rtol=1e-10,
+        j2_atol=1e-10,
+        propagate_target=False,
+        trajectory_samples=41,
+    )
+    times = result.trajectory.times
+    pos_ref, vel_ref = result.sequence.sample_trajectory(times)
+    ref_states = np.concatenate([pos_ref, vel_ref], axis=1)
+    assert np.allclose(result.trajectory.states, ref_states, rtol=1e-6, atol=1e-2)
+
+    on = propagate_discrete_guidance_j2(
+        _paper_iqlaw(),
+        mee0,
+        meet,
+        conv_tol=1e-6,
+        max_steps=1,
+        j2_enabled=True,
+        j2_rtol=1e-10,
+        j2_atol=1e-10,
+        propagate_target=False,
+        trajectory_samples=41,
+    )
+    pos_tb, vel_tb = on.sequence.sample_trajectory(on.trajectory.times)
+    tb_states = np.concatenate([pos_tb, vel_tb], axis=1)
+    rel = np.linalg.norm(on.trajectory.states[-1] - tb_states[-1]) / np.linalg.norm(
+        tb_states[-1]
+    )
+    assert rel > 1e-5
 
 
 def test_j2_sim_closed_loop_converges_with_j2():
     mee0 = keplerian_to_mee(KEP0_CHASER)
     meet = keplerian_to_mee(KEP0_TARGET)
-    seq, clf, diag = propagate_discrete_guidance_j2(
+    result = propagate_discrete_guidance_j2(
         _paper_iqlaw(),
         mee0,
         meet,
@@ -597,26 +771,33 @@ def test_j2_sim_closed_loop_converges_with_j2():
         j2_enabled=True,
         propagate_target=True,
     )
-    assert diag.converged is True
-    assert diag.propagation_status == "ok"
-    assert len(seq) < 8
+    extras = result.extras
+    clf = np.asarray(result.clf_values)
+    assert extras["converged"] is True
+    assert extras["propagation_status"] == "ok"
+    assert len(result.sequence) < 8
     assert float(clf[-1]) <= 1e-6
-    assert np.asarray(clf)[0] > 1e-2
+    assert clf[0] > 1e-2
     assert float(clf[-1]) < float(clf[0]) * 1e-4
-    # Guidance tracks a target that has drifted under J2.
-    tg_init = diag.target_mee_initial
-    target_drift = diag.target_mee_final[:5] - tg_init[:5]
-    target_drift = target_drift / np.array([tg_init[0], 1.0, 1.0, 1.0, 1.0])
-    assert np.linalg.norm(target_drift) > 1e-4
-    init_err = diag.chaser_mee_initial[:5] - diag.target_mee_initial[:5]
-    final_err = diag.chaser_mee_final[:5] - diag.target_mee_final[:5]
+    # Guidance tracks a target that has moved under J2.
+    tg_init = extras["target_mee_initial"]
+    normalized_delta = (extras["target_mee_final"][:5] - tg_init[:5]) / np.array(
+        [tg_init[0], 1.0, 1.0, 1.0, 1.0]
+    )
+    assert np.linalg.norm(normalized_delta) > 1e-4
+    init_err = (extras["chaser_mee_initial"][:5] - extras["target_mee_initial"][:5]) / np.array(
+        [tg_init[0], 1.0, 1.0, 1.0, 1.0]
+    )
+    final_err = (extras["chaser_mee_final"][:5] - extras["target_mee_final"][:5]) / np.array(
+        [tg_init[0], 1.0, 1.0, 1.0, 1.0]
+    )
     assert np.linalg.norm(final_err) < np.linalg.norm(init_err) * 1e-2
 
 
 def test_j2_sim_propagation_failure_stops_and_is_not_converged():
     mee0 = keplerian_to_mee(KEP0_CHASER)
     meet = keplerian_to_mee(KEP0_TARGET)
-    seq, clf, diag = propagate_discrete_guidance_j2(
+    result = propagate_discrete_guidance_j2(
         _paper_iqlaw(),
         mee0,
         meet,
@@ -626,21 +807,27 @@ def test_j2_sim_propagation_failure_stops_and_is_not_converged():
         j2_max_steps=1,
         propagate_target=False,
     )
+    extras = result.extras
     # The failed propagation aborts active continuation: no impulse is
     # applied, the attempted stats/status are still surfaced, and the result
     # is never reported as a valid converged trajectory.
-    assert diag.steps_executed == 0
-    assert len(seq) == 0
-    assert diag.propagation_status == "max_steps"
-    assert diag.converged is False
-    assert diag.final_clf > 1e-6
-    assert diag.n_propagations == 1
-    assert diag.total_solver_steps >= 1
-    assert diag.max_solver_steps == diag.total_solver_steps
-    assert np.asarray(seq.impulse_vals).shape == (0, 3)
-    assert np.isfinite(np.asarray(seq.impulse_vals)).all()
-    assert np.asarray(clf).shape == (1,)
-    assert np.isfinite(np.asarray(clf)).all()
+    assert extras["steps_executed"] == 0
+    assert len(result.sequence) == 0
+    assert extras["propagation_status"] == "max_steps"
+    assert extras["converged"] is False
+    assert extras["final_clf"] > 1e-6
+    assert extras["n_propagations"] == 1
+    assert extras["total_solver_steps"] >= 1
+    assert extras["max_solver_steps"] == extras["total_solver_steps"]
+    assert np.asarray(result.sequence.impulse_vals).shape == (0, 3)
+    assert np.isfinite(np.asarray(result.sequence.impulse_vals)).all()
+    assert np.asarray(result.clf_values).shape == (1,)
+    assert np.isfinite(np.asarray(result.clf_values)).all()
+    assert extras["chaser_mee_pre_impulse"].shape == (0, 6)
+    assert result.trajectory.times.shape == (1,)
+    assert np.allclose(
+        result.trajectory.states[0], extras["chaser_cart_initial"]
+    )
 
 
 def test_j2_sim_validates_adaptive_parameters():
@@ -658,6 +845,117 @@ def test_j2_sim_validates_adaptive_parameters():
     with pytest.raises(ValueError, match="j2_rtol and j2_atol"):
         propagate_discrete_guidance_j2(
             guidance, mee0, meet, conv_tol=1e-6, j2_atol=-1.0
+        )
+    with pytest.raises(ValueError, match="trajectory_samples"):
+        propagate_discrete_guidance_j2(
+            guidance,
+            mee0,
+            meet,
+            conv_tol=1e-6,
+            max_steps=1,
+            trajectory_samples=1,
+        )
+
+
+def test_sample_j2_trajectory_zero_j2_matches_two_body():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0_nd = np.asarray(keplerian_to_cartesian(kep0, 1.0))
+    cart0_si = _cart_nd_to_si(cart0_nd)
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+    times_s = np.linspace(0.0, 0.75 * period, 31) * float(TU)
+
+    trajectory = sample_j2_trajectory(
+        cart0_si,
+        times_s,
+        j2=0.0,
+        rtol=1e-9,
+        atol=1e-9,
+    )
+    assert trajectory.state_type == "cartesian"
+    assert trajectory.times.shape == times_s.shape
+    assert trajectory.metadata["trajectory_source"] == (
+        "j2_propagated_cartesian"
+    )
+    assert trajectory.metadata["j2_active"] is False
+
+    got_nd = np.vstack(
+        [_cart_si_to_nd(state) for state in trajectory.states]
+    )
+    expected_nd = np.vstack(
+        [
+            np.asarray(
+                propagate_lagrange_cart(float(t_s) / float(TU), cart0_nd)
+            )
+            for t_s in times_s
+        ]
+    )
+    assert np.allclose(got_nd, expected_nd, rtol=1e-7, atol=1e-9)
+
+
+def test_sample_j2_trajectory_j2_on_differs_and_applies_impulses():
+    kep0 = np.array([1.1, 0.05, 0.6, 0.3, 0.7, 0.2])
+    cart0_nd = np.asarray(keplerian_to_cartesian(kep0, 1.0))
+    cart0_si = _cart_nd_to_si(cart0_nd)
+    period = 2.0 * np.pi * np.sqrt(kep0[0] ** 3)
+    t_imp_s = 0.5 * period * float(TU)
+    times_s = np.array([0.0, 0.25 * period * float(TU), t_imp_s, period * float(TU)])
+    impulse_si = np.array([0.0, 0.0, 0.002]) * (float(LU) / float(TU))
+
+    off = sample_j2_trajectory(cart0_si, times_s, j2=0.0)
+    on = sample_j2_trajectory(cart0_si, times_s, j2=J2_EARTH)
+    assert on.metadata["j2_active"] is True
+    assert not np.allclose(off.states, on.states, rtol=1e-8, atol=1e-3)
+
+    with_impulse = sample_j2_trajectory(
+        cart0_si,
+        times_s,
+        impulse_times=np.array([t_imp_s]),
+        impulse_vals=impulse_si[None, :],
+        j2=0.0,
+        rtol=1e-9,
+        atol=1e-9,
+    )
+    pre_nd = np.array(
+        propagate_lagrange_cart(float(t_imp_s) / float(TU), cart0_nd),
+        dtype=float,
+        copy=True,
+    )
+    pre_nd[3:] += np.asarray(impulse_si) * float(TU) / float(LU)
+    got_imp_nd = _cart_si_to_nd(with_impulse.states[2])
+    # At an exact impulse epoch the sampler returns the post-impulse state.
+    assert np.allclose(got_imp_nd, pre_nd, rtol=1e-7, atol=1e-9)
+    # Position is continuous across the impulse; velocity is not.
+    assert np.allclose(
+        with_impulse.states[2, :3], off.states[2, :3], rtol=1e-7, atol=1e-2
+    )
+    assert not np.allclose(with_impulse.states[2, 3:], off.states[2, 3:])
+
+
+def test_sample_j2_trajectory_validation_errors():
+    cart0_si = _cart_nd_to_si(
+        np.asarray(keplerian_to_cartesian([1.1, 0.05, 0.6, 0.3, 0.7, 0.2], 1.0))
+    )
+    with pytest.raises(ValueError, match="cart0"):
+        sample_j2_trajectory(np.zeros(5), [0.0])
+    with pytest.raises(ValueError, match="non-negative"):
+        sample_j2_trajectory(cart0_si, [-1.0, 0.0])
+    with pytest.raises(ValueError, match="non-decreasing"):
+        sample_j2_trajectory(cart0_si, [1.0, 0.0])
+    with pytest.raises(ValueError, match="Unknown solver"):
+        sample_j2_trajectory(cart0_si, [0.0], solver="Bogus")
+    with pytest.raises(ValueError, match="impulse_vals"):
+        sample_j2_trajectory(
+            cart0_si,
+            [0.0],
+            impulse_times=[1.0],
+            impulse_vals=np.zeros((2, 3)),
+        )
+    # A failed propagation is surfaced explicitly, not silent.
+    with pytest.raises(RuntimeError, match="max_steps"):
+        sample_j2_trajectory(
+            cart0_si,
+            [float(TU) * 10.0],
+            max_steps=1,
         )
 
 
@@ -683,7 +981,7 @@ def test_j2_sim_impulses_match_rk4_guardrail():
         },
     }
     for j2_enabled, ref in guardrails.items():
-        seq, clf, diag = propagate_discrete_guidance_j2(
+        result = propagate_discrete_guidance_j2(
             guidance,
             mee0,
             meet,
@@ -692,8 +990,11 @@ def test_j2_sim_impulses_match_rk4_guardrail():
             j2_enabled=j2_enabled,
             propagate_target=True,
         )
-        assert diag.converged is True
-        assert diag.propagation_status == "ok"
+        seq = result.sequence
+        clf = result.clf_values
+        extras = result.extras
+        assert extras["converged"] is True
+        assert extras["propagation_status"] == "ok"
         assert len(seq) == ref["n_impulses"]
         assert float(clf[-1]) <= 1e-6
         dvs = np.asarray(seq.impulse_dvs, dtype=float)
@@ -701,7 +1002,7 @@ def test_j2_sim_impulses_match_rk4_guardrail():
         # Guardrail log values are rounded to 0.01 m/s, 0.001 h (tof),
         # and 0.0001 h (impulse epochs); compare within display rounding.
         assert abs(float(np.sum(dvs)) - ref["total_dv"]) < 0.01
-        assert abs(float(diag.total_tof) / 3600.0 - ref["tof_h"]) < 1e-3
+        assert abs(float(extras["total_tof"]) / 3600.0 - ref["tof_h"]) < 1e-3
         assert np.allclose(dvs, ref["impulse_dvs"], atol=0.01, rtol=0.0)
         assert np.allclose(times_h, ref["impulse_times_h"], atol=1e-4, rtol=0.0)
 
@@ -733,12 +1034,43 @@ def test_j2_discrete_sim_script_smoke(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr
     assert "J2 on vs off" in result.stdout
+    assert "target_mode=fixed (default)" in result.stdout
     assert "propagation_status=ok" in result.stdout
     assert "propagation stats:" in result.stdout
+    assert "MEE error norm:" in result.stdout
     assert "Figure saved to" in result.stdout
+    lowered = result.stdout.lower()
+    assert "drift" not in lowered
+    assert "separation" not in lowered
+    assert "final_sep" not in lowered
     assert output.exists()
     assert output.stat().st_size > 0
     assert output.read_bytes().startswith(b"%PDF-")
+
+
+def test_j2_discrete_sim_script_cli_and_source():
+    script = Path(__file__).resolve().parents[1] / "scripts" / "j2_discrete_sim.py"
+    spec = importlib.util.spec_from_file_location("j2_script_module", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    default = module.parse_args([])
+    assert default.moving_target is False
+    assert not hasattr(default, "fixed_target")
+    moving = module.parse_args(["--moving-target"])
+    assert moving.moving_target is True
+    with pytest.raises(SystemExit):
+        module.parse_args(["--fixed-target"])
+
+    source = script.read_text(encoding="utf-8")
+    assert "target_drift" not in source
+    assert "final_separation" not in source
+    assert "subplots(3" not in source
+    assert "plt.show" not in source
+    assert "FIG_SMALL" in source
+    assert "plot_elements(" in source
+    assert "plot_trajectory_3d(" in source
 
 
 def _j2_accel_from_potential(
