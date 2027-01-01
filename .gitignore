@@ -11,6 +11,7 @@ venv
 
 # outputs
 outputs/
+results/
 *.csv
 *.log
 *.pdf
