@@ -1,194 +1,81 @@
-"""Monte Carlo simulation of impulsive CCM (ICCM) orbit transfers.
+"""Generalized Monte Carlo runner for impulsive Lyapunov guidance laws.
 
-Ports the legacy ``scripts/monte_carlo_prev.py`` (old miro MCCM API) to the
-current ilf discrete guidance simulator. Random state draws replicate the
-legacy order and distributions so a given seed produces the same cases.
+Runs ICCM, IQLaw, or ImpIlgen on a wide cases CSV (see
+``scripts/generate_cases.py``), writing the wide CSV schema incrementally
+with optional resume by ``(case_id, law, gamma)``. Legacy sampling helpers
+live in :mod:`ilf.studies.legacy`.
 """
 
+from __future__ import annotations
+
 import argparse
-import csv
-import time
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import numpy as np
-from tqdm import trange
-
-from ilf.converters import keplerian_to_cartesian
-from ilf.guidance import ICCM
-from ilf.nondim import MU_EARTH
-from ilf.sim import propagate_discrete_guidance
-
-LEGACY_CSV_COLUMNS = [
-    "ch_a",
-    "ch_e",
-    "ch_i",
-    "ch_raan",
-    "ch_argp",
-    "ch_nu",
-    "tg_a",
-    "tg_e",
-    "tg_i",
-    "tg_raan",
-    "tg_argp",
-    "tg_nu",
-    "total_dv",
-    "total_tof",
-    "num_steps",
-    "initial_lyapunov_value",
-]
-CSV_COLUMNS = [*LEGACY_CSV_COLUMNS, "converged", "final_clf"]
+from ilf.studies.cases import load_cases
+from ilf.studies.mc import (
+    LAW_NAMES,
+    parse_case_ids,
+    resolve_gamma,
+    run_campaign,
+)
 
 
-def generate_random_states(
-    rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Generate random initial chaser and target Keplerian states.
-
-    Draw order and distributions match ``scripts/monte_carlo_prev.py`` exactly.
-
-    Parameters
-    ----------
-    rng : np.random.Generator
-        Explicit random number generator (use ``np.random.default_rng(seed)``).
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray]
-        Chaser and target Keplerian elements ``[a, e, i, raan, argp, nu]`` with
-        ``a`` in metres and angles in radians.
-    """
-    a_ch = rng.uniform(6900e3, 8000e3)
-    a_tg = rng.uniform(6900e3, 8000e3)
-
-    e_ch = rng.uniform(0, 0.03)
-    e_tg = rng.uniform(0, 0.03)
-
-    i_tg = rng.uniform(0, np.radians(90))
-    i_ch = (i_tg + rng.uniform(-np.pi / 180, np.pi / 180)) % (np.pi / 2)
-
-    raan_tg = rng.uniform(0, 2 * np.pi)
-    raan_ch = (raan_tg + rng.uniform(-np.pi / 9, np.pi / 9)) % (2 * np.pi)
-
-    argp_ch = rng.uniform(0, 2 * np.pi)
-    argp_tg = rng.uniform(0, 2 * np.pi)
-
-    nu_ch = rng.uniform(0, 2 * np.pi)
-    nu_tg = rng.uniform(0, 2 * np.pi)
-
-    chaser_state = np.array([a_ch, e_ch, i_ch, raan_ch, argp_ch, nu_ch])
-    target_state = np.array([a_tg, e_tg, i_tg, raan_tg, argp_tg, nu_tg])
-    return chaser_state, target_state
-
-
-def run_sequence(
-    guidance: ICCM,
-    kep_ch: np.ndarray,
-    kep_tg: np.ndarray,
-    conv_tol: float = 1e-6,
-    max_steps: int = 50,
-) -> tuple[float, float, int, float, bool, float]:
-    """
-    Run one ICCM transfer from Keplerian chaser and target states.
-
-    Parameters
-    ----------
-    guidance : ICCM
-        Nondimensionalized ICCM guidance law (constructed once and reused).
-    kep_ch : np.ndarray
-        Chaser initial Keplerian elements ``[a, e, i, raan, argp, nu]``.
-    kep_tg : np.ndarray
-        Target Keplerian elements ``[a, e, i, raan, argp, nu]``.
-    conv_tol : float
-        CLF convergence tolerance.
-    max_steps : int
-        Maximum number of impulses.
-
-    Returns
-    -------
-    tuple[float, float, int, float, bool, float]
-        ``(total_dv, total_tof, num_steps, initial_lyapunov_value, converged,
-        final_clf)`` with dimensional dv in m/s and tof in s.
-    """
-    cart_ch = keplerian_to_cartesian(kep_ch, MU_EARTH)
-    cart_tg = keplerian_to_cartesian(kep_tg, MU_EARTH)
-
-    impulses, clf_values = propagate_discrete_guidance(
-        guidance=guidance,
-        initial_state=cart_ch,
-        target_state=cart_tg,
-        conv_tol=conv_tol,
-        max_steps=max_steps,
-    )
-
-    total_dv = float(np.sum(np.asarray(impulses.impulse_dvs)))
-    impulse_times = np.asarray(impulses.impulse_times)
-    total_tof = float(impulse_times[-1]) if impulse_times.size > 0 else 0.0
-    num_steps = len(impulses)
-    initial_lyapunov_value = float(clf_values[0])
-    final_clf = float(clf_values[-1])
-    converged = bool(final_clf < conv_tol)
-
-    return (
-        total_dv,
-        total_tof,
-        num_steps,
-        initial_lyapunov_value,
-        converged,
-        final_clf,
-    )
-
-
-def build_row(
-    kep_ch: np.ndarray,
-    kep_tg: np.ndarray,
-    metrics: tuple[float, float, int, float, bool, float] | None,
-) -> list[float | int]:
-    """
-    Build a CSV row from states and metrics.
-
-    If ``metrics`` is None (a failed case), metric columns are written as NaN
-    with ``converged`` set to 0 so the row remains parseable.
-    """
-    state_values = [float(x) for x in kep_ch] + [float(x) for x in kep_tg]
-    if metrics is None:
-        return [*state_values, np.nan, np.nan, np.nan, np.nan, 0, np.nan]
-
-    total_dv, total_tof, num_steps, initial_clf, converged, final_clf = metrics
-    return [
-        *state_values,
-        total_dv,
-        total_tof,
-        int(num_steps),
-        initial_clf,
-        int(converged),
-        final_clf,
-    ]
+def _law_type(value: str) -> str:
+    """Normalize a CLI law value."""
+    key = value.strip().lower()
+    if key not in LAW_NAMES:
+        raise argparse.ArgumentTypeError(
+            f"invalid law {value!r}; choose from {', '.join(LAW_NAMES)}"
+        )
+    return key
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse command-line arguments."""
+    """Parse command-line arguments and resolve law-dependent defaults."""
     parser = argparse.ArgumentParser(
-        description="Monte Carlo simulation of impulsive CCM (ICCM) transfers."
+        description=(
+            "Run a generalized wide-case Monte Carlo campaign for ICCM, "
+            "IQLaw, or ImpIlgen."
+        )
     )
     parser.add_argument(
-        "--n-runs",
-        type=int,
-        default=2000,
-        help="Number of random cases to simulate (default: 2000).",
+        "--law",
+        type=_law_type,
+        default="iccm",
+        help=f"Guidance law: {', '.join(LAW_NAMES)} (default: iccm).",
     )
     parser.add_argument(
-        "--seed",
-        type=int,
-        default=185217,
-        help="Random seed for state generation (default: 185217).",
+        "--cases",
+        type=Path,
+        default=Path("results/cases_wide_10000.csv"),
+        help=(
+            "Wide cases CSV (default: results/cases_wide_10000.csv)."
+        ),
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("mc_results.csv"),
-        help="Output CSV path (default: mc_results.csv).",
+        default=None,
+        help=(
+            "Output wide CSV path. Default: "
+            "results/mc_wide/<law>_gamma<gamma>.csv."
+        ),
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help=(
+            "Discrete guidance damping multiplier. Defaults per law: "
+            "ICCM 200, IQLaw 100, ImpIlgen 50."
+        ),
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip completed (case_id, law, gamma) rows and append new rows.",
     )
     parser.add_argument(
         "--max-steps",
@@ -203,73 +90,64 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="CLF convergence tolerance (default: 1e-6).",
     )
     parser.add_argument(
-        "--gamma",
-        type=float,
-        default=200.0,
-        help="Discrete guidance damping multiplier (default: 200.0).",
+        "--limit",
+        type=int,
+        default=None,
+        help="Run only the first N selected cases (optional).",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--case-ids",
+        type=str,
+        default=None,
+        help="Comma/space-separated case IDs to run (optional).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.max_steps < 1:
+        parser.error("--max-steps must be >= 1")
+    if args.conv_tol <= 0.0 or args.conv_tol != args.conv_tol:
+        parser.error("--conv-tol must be positive and finite")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be >= 1")
+    try:
+        args.gamma = resolve_gamma(args.law, args.gamma)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        args.case_ids = parse_case_ids(args.case_ids)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.output is None:
+        args.output = (
+            Path("results/mc_wide") / f"{args.law}_gamma{args.gamma:g}.csv"
+        )
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Run the Monte Carlo simulation and write rows incrementally to CSV."""
+    """Run the campaign CLI and print a concise summary."""
     args = parse_args(argv)
-
-    output_path: Path = args.output
-
-    rng = np.random.default_rng(args.seed)
-    guidance = ICCM(
-        params={"k": 10, "kp": 100, "wp": 1, "rp_min": 6878e3},
+    if not args.cases.exists():
+        print(f"Cases CSV not found: {args.cases}", file=sys.stderr)
+        raise SystemExit(2)
+    cases_data = load_cases(args.cases)
+    summary = run_campaign(
+        cases_data,
+        args.output,
+        law=args.law,
         gamma=args.gamma,
+        resume=args.resume,
+        max_steps=args.max_steps,
+        conv_tol=args.conv_tol,
+        limit=args.limit,
+        case_ids=args.case_ids,
+        verbose=True,
     )
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    start = time.perf_counter()
-    num_errors = 0
-    num_converged = 0
-
     print(
-        f"Starting Monte Carlo: n_runs={args.n_runs} seed={args.seed} "
-        f"max_steps={args.max_steps} conv_tol={args.conv_tol} "
-        f"gamma={args.gamma} -> {args.output}",
-        flush=True,
-    )
-
-    with output_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(CSV_COLUMNS)
-        f.flush()
-
-        for i in trange(args.n_runs, desc="Monte Carlo", unit="case"):
-            kep_ch, kep_tg = generate_random_states(rng)
-            metrics = None
-            try:
-                metrics = run_sequence(
-                    guidance=guidance,
-                    kep_ch=kep_ch,
-                    kep_tg=kep_tg,
-                    conv_tol=args.conv_tol,
-                    max_steps=args.max_steps,
-                )
-            except Exception as exc:  # noqa: BLE001
-                # Keep the run going when a single case fails.
-                num_errors += 1
-                print(
-                    f"[{i + 1:5d}/{args.n_runs}] case failed: "
-                    f"{type(exc).__name__}: {exc}",
-                    flush=True,
-                )
-            else:
-                num_converged += int(metrics[4])
-
-            writer.writerow(build_row(kep_ch, kep_tg, metrics))
-            f.flush()
-
-    elapsed = time.perf_counter() - start
-    print(
-        f"Finished {args.n_runs} cases in {elapsed:.1f}s "
-        f"(converged={num_converged}, errors={num_errors}) -> {args.output}",
-        flush=True,
+        f"Campaign summary: law={summary.law} gamma={summary.gamma:g} "
+        f"selected={summary.n_selected}/{summary.n_total_cases} "
+        f"written={summary.n_written} skipped={summary.n_skipped} "
+        f"statuses={summary.status_counts} elapsed={summary.elapsed_s:.2f}s"
     )
 
 
