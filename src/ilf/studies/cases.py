@@ -337,8 +337,7 @@ def validate_cases(
         ("target nu", tg_nu),
     ):
         _raise_first(
-            (angle < ANGLE_MIN - _TOL_ANGLE_RAD)
-            | (angle >= ANGLE_MAX + _TOL_ANGLE_RAD),
+            (angle < ANGLE_MIN - _TOL_ANGLE_RAD) | (angle >= ANGLE_MAX),
             f"{label} outside [0, 2*pi) rad",
         )
 

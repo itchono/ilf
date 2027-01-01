@@ -218,6 +218,11 @@ def test_validate_cases_rejects_invariant_violations():
     with pytest.raises(ValueError, match="argp"):
         validate_cases(bad_argp)
 
+    bad_angle = data.copy()
+    bad_angle[0, 6] = 2.0 * np.pi
+    with pytest.raises(ValueError, match="2\\*pi"):
+        validate_cases(bad_angle)
+
     bad_nan = data.copy()
     bad_nan[0, 4] = np.nan
     with pytest.raises(ValueError, match="non-finite"):
