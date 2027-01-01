@@ -342,10 +342,16 @@ class ImpulseSequence:
                     start=1,
                 )
             )
+        total_row = (
+            f"        \\text{{(Total)}}   & {self.wait_times.sum():.2f}   "
+            f"& {self.impulse_dvs.sum():.2f}              "
+        )
+        if clf_values is not None:
+            total_row += "& "
         rows.extend(
             [
                 "        \\midrule",
-                f"        \\text{{(Total)}}   & {self.wait_times.sum():.2f}   & {self.impulse_dvs.sum():.2f}              \\\\ ",
+                total_row + "\\\\ ",
                 "        \\bottomrule",
             ]
         )

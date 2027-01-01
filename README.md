@@ -296,8 +296,12 @@ python scripts/gamma_sweep.py --postprocess-only --law iccm \
 
 Script outputs:
 
-- `impilgen.py`, `iqlaw.py`, `iccm.py`, `hohmann_transfer.py`: concise stdout metrics, a
-  LaTeX impulse table, and a 3D trajectory PDF in `--output-dir` (no blocking display).
+- `impilgen.py`: concise stdout metrics and, when impulses are produced,
+  `impilgen_trajectory.pdf` in `--output-dir` (no LaTeX table; no blocking display).
+- `iqlaw.py`, `iccm.py`, `hohmann_transfer.py`: concise stdout metrics, a LaTeX impulse table
+  (`iqlaw_table.tex`, `iccm_table.tex`, `hohmann_table.tex`; the IQLaw and ICCM tables include
+  the CLF column), and a 3D trajectory PDF (`iqlaw_trajectory.pdf`, `iccm_trajectory.pdf`,
+  `hohmann_trajectory.pdf`) in `--output-dir` (no blocking display).
 - `iqlaw_rendezvous.py`: `rendezvous_<mode>_table.tex` and trajectory/elements/phase/impulses
   PDFs in `--output-dir`.
 - `j2_discrete_sim.py`: 4-page `j2_results.pdf` (2×3 MEE elements, CLF, impulses, 3D

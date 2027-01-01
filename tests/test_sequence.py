@@ -186,6 +186,25 @@ def test_sample_trajectory_empty_sequence_scalar_and_array_inputs():
         seq2.sample_trajectory(np.nan)
 
 
+def test_as_latex_table_total_row_has_clf_placeholder_cell():
+    seq = _circular_sequence([100.0, 200.0])
+    clf_values = np.array([1.0, 0.1, 0.01])
+
+    def total_row(table: str) -> str:
+        matches = [line for line in table.splitlines() if r"\text{(Total)}" in line]
+        assert len(matches) == 1
+        return matches[0]
+
+    with_clf = total_row(seq.as_latex_table(clf_values=clf_values))
+    cells_with_clf = with_clf.split(r"\\")[0].split("&")
+    assert len(cells_with_clf) == 4
+    assert cells_with_clf[-1].strip() == ""
+
+    without_clf = total_row(seq.as_latex_table())
+    cells_without_clf = without_clf.split(r"\\")[0].split("&")
+    assert len(cells_without_clf) == 3
+
+
 def test_to_trajectory_helper():
     seq = _circular_sequence([100.0, 200.0])
     defaults = seq.to_trajectory(n_samples=11)
