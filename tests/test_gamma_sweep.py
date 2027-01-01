@@ -174,6 +174,64 @@ def test_default_gamma_grid_exact_and_parsing():
         gs.resolve_laws([])
 
 
+def test_sweep_metadata_gamma_grid_derived_from_supplied_gammas():
+    def _meta(gammas):
+        return gs.build_sweep_metadata(
+            laws=["iccm"],
+            gammas=gammas,
+            cases_source="cases.csv",
+            n_cases_requested=5,
+            n_cases_selected=5,
+            case_ids=[1, 2, 3, 4, 5],
+            max_steps=200,
+            conv_tol=1e-6,
+        )
+
+    default_meta = _meta(gs.default_gamma_grid())
+    assert default_meta["gammas"] == pytest.approx(
+        gs.default_gamma_grid().tolist()
+    )
+    assert default_meta["gamma_grid"] == {
+        "spacing": "geomspace",
+        "min": 5.0,
+        "max": 2000.0,
+        "count": 15,
+    }
+
+    subset_meta = _meta([5.0, 2000.0])
+    assert subset_meta["gamma_grid"] == {
+        "spacing": "geomspace",
+        "min": 5.0,
+        "max": 2000.0,
+        "count": 2,
+    }
+
+    custom_meta = _meta([5.0, 50.0, 100.0, 200.0, 2000.0])
+    assert custom_meta["gamma_grid"] == {
+        "spacing": "custom",
+        "min": 5.0,
+        "max": 2000.0,
+        "count": 5,
+    }
+
+    single_meta = _meta([42.0])
+    assert single_meta["gamma_grid"] == {
+        "spacing": "custom",
+        "min": 42.0,
+        "max": 42.0,
+        "count": 1,
+    }
+
+    # Metadata consistency invariants for every grid shape.
+    for meta in (default_meta, subset_meta, custom_meta, single_meta):
+        grid = meta["gamma_grid"]
+        assert grid["count"] == len(meta["gammas"])
+        assert grid["min"] == pytest.approx(min(meta["gammas"]))
+        assert grid["max"] == pytest.approx(max(meta["gammas"]))
+        assert grid["spacing"] in ("geomspace", "custom")
+        assert meta["runs"][0]["gammas"] == meta["gammas"]
+
+
 def test_select_sweep_cases_first_n_and_shared_subset(tmp_path):
     cases = generate_cases(6, seed=123)
     selected = gs.select_sweep_cases(cases, 4)
@@ -271,8 +329,22 @@ def test_run_gamma_sweep_resume_keys_no_duplicates_and_metadata(
         "iqlaw": 100.0,
         "impilgen": 50.0,
     }
+    assert metadata["gamma_grid"] == {
+        "spacing": "geomspace",
+        "min": 5.0,
+        "max": 2000.0,
+        "count": 2,
+    }
+    assert len(metadata["runs"]) == 1
+    assert metadata["runs"][0]["gammas"] == [5.0, 2000.0]
+    assert metadata["runs"][0]["resume"] is False
 
-    # Resume no-op: nothing runs, no rows appended.
+    def _metadata() -> dict[str, Any]:
+        return json.loads(
+            (output_dir / "metadata.json").read_text(encoding="utf-8")
+        )
+
+    # Resume no-op: nothing runs, no rows appended, history preserved.
     _FakeEngine.calls.clear()
     resumed = gs.run_gamma_sweep(
         cases,
@@ -290,8 +362,13 @@ def test_run_gamma_sweep_resume_keys_no_duplicates_and_metadata(
         for summary in resumed.summaries
     )
     assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 7
+    resumed_meta = _metadata()
+    assert resumed_meta["gammas"] == [5.0, 2000.0]
+    assert resumed_meta["case_ids"] == [1, 2, 3]
+    assert len(resumed_meta["runs"]) == 2
 
-    # Resume with a new gamma appends only that gamma's rows.
+    # Resume with a new gamma appends only that gamma's rows and merges
+    # metadata (laws/gammas/case ids preserved, run history extended).
     _FakeEngine.calls.clear()
     added = gs.run_gamma_sweep(
         cases,
@@ -313,8 +390,22 @@ def test_run_gamma_sweep_resume_keys_no_duplicates_and_metadata(
         for row in rows_after
     ]
     assert len(keys_after) == len(set(keys_after))
+    added_meta = _metadata()
+    assert added_meta["gammas"] == [5.0, 100.0, 2000.0]
+    assert added_meta["case_ids"] == [1, 2, 3]
+    assert added_meta["n_cases_selected"] == 3
+    assert added_meta["gamma_grid"] == {
+        "spacing": "geomspace",
+        "min": 5.0,
+        "max": 2000.0,
+        "count": 3,
+    }
+    assert len(added_meta["runs"]) == 3
+    assert added_meta["runs"][-1]["gammas"] == [100.0]
+    assert added_meta["runs"][-1]["resume"] is True
 
-    # Resume with a case subset skips completed keys without duplicating.
+    # Resume with a case subset skips completed keys without duplicating and
+    # preserves the superset metadata.
     _FakeEngine.calls.clear()
     subset = gs.run_gamma_sweep(
         cases,
@@ -329,8 +420,14 @@ def test_run_gamma_sweep_resume_keys_no_duplicates_and_metadata(
     assert subset.summaries[0].n_written == 0
     assert subset.summaries[0].n_skipped == 2
     assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 10
+    subset_meta = _metadata()
+    assert subset_meta["gammas"] == [5.0, 100.0, 2000.0]
+    assert subset_meta["case_ids"] == [1, 2, 3]
+    assert subset_meta["n_cases_requested"] == 3
+    assert subset_meta["n_cases_selected"] == 3
+    assert len(subset_meta["runs"]) == 4
 
-    # Without --resume the first gamma overwrites the per-law file.
+    # Without --resume the first gamma overwrites the per-law CSV and log.
     gs.run_gamma_sweep(
         cases,
         output_dir,
@@ -341,6 +438,16 @@ def test_run_gamma_sweep_resume_keys_no_duplicates_and_metadata(
         verbose=False,
     )
     assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 3
+    log_after = log_path.read_text(encoding="utf-8")
+    assert "gamma=2000.0" not in log_after
+    assert "gamma=100.0" not in log_after
+    assert "gamma=5.0" in log_after
+    assert log_after.count("Gamma sweep law=iccm gammas=") == 1
+    fresh_meta = _metadata()
+    assert fresh_meta["gammas"] == [5.0]
+    assert fresh_meta["case_ids"] == [1, 2]
+    assert fresh_meta["n_cases_selected"] == 2
+    assert len(fresh_meta["runs"]) == 1
 
     # "all" laws writes one checkpoint per law.
     all_dir = tmp_path / "all_laws"
@@ -904,6 +1011,8 @@ def test_cli_parsing_help_and_source_checks(gamma_script, capsys, tmp_path):
     assert defaults.output_dir == Path("results/mc_gamma")
     assert defaults.resume is False
     assert defaults.postprocess_only is False
+    assert defaults.max_steps_provided is False
+    assert defaults.conv_tol_provided is False
 
     parsed = gamma_script.parse_args(
         [
@@ -931,6 +1040,14 @@ def test_cli_parsing_help_and_source_checks(gamma_script, capsys, tmp_path):
     assert parsed.output_dir == tmp_path / "out"
     assert parsed.resume is True
     assert parsed.postprocess_only is True
+    assert parsed.max_steps_provided is True
+    assert parsed.conv_tol_provided is True
+
+    explicit_eq = gamma_script.parse_args(
+        ["--max-steps=50", "--conv-tol=1e-5"]
+    )
+    assert explicit_eq.max_steps_provided is True
+    assert explicit_eq.conv_tol_provided is True
 
     for bad_args in (
         ["--law", "magic"],
@@ -991,6 +1108,67 @@ def test_cli_parsing_help_and_source_checks(gamma_script, capsys, tmp_path):
     assert "dpi=300" in module_source
     assert 'bbox_inches="tight"' in module_source
     assert "FIG_SMALL" in module_source and "FIG_LARGE" in module_source
+
+
+def test_postprocess_only_cli_explicit_settings_override_metadata(
+    gamma_script, tmp_path
+):
+    post_dir = tmp_path / "post_settings"
+    _write_wide(post_dir / "gamma_iccm.csv", [_row(1, "iccm", 5.0)])
+    metadata = gs.build_sweep_metadata(
+        laws=["iccm"],
+        gammas=[5.0],
+        cases_source="cases.csv",
+        n_cases_requested=1,
+        n_cases_selected=1,
+        case_ids=[1],
+        max_steps=200,
+        conv_tol=1e-6,
+    )
+    gs.write_sweep_metadata(gs.metadata_path_for(post_dir), metadata)
+
+    fallback = gamma_script.main(
+        [
+            "--postprocess-only",
+            "--law",
+            "iccm",
+            "--output-dir",
+            str(post_dir),
+        ]
+    )
+    assert fallback.summary_rows[0]["max_steps"] == 200
+    assert fallback.summary_rows[0]["conv_tol"] == pytest.approx(1e-6)
+
+    explicit = gamma_script.main(
+        [
+            "--postprocess-only",
+            "--law",
+            "iccm",
+            "--max-steps",
+            "37",
+            "--conv-tol",
+            "1e-4",
+            "--output-dir",
+            str(post_dir),
+        ]
+    )
+    assert explicit.summary_rows[0]["max_steps"] == 37
+    assert explicit.summary_rows[0]["conv_tol"] == pytest.approx(1e-4)
+
+    # Supplying only one setting forwards it while the other falls back.
+    partial = gamma_script.main(
+        [
+            "--postprocess-only",
+            "--law",
+            "iccm",
+            "--max-steps",
+            "55",
+            "--output-dir",
+            str(post_dir),
+        ]
+    )
+    assert partial.summary_rows[0]["max_steps"] == 55
+    assert partial.summary_rows[0]["conv_tol"] == pytest.approx(1e-6)
 
 
 def test_cli_small_real_smoke_and_resume(tmp_path):

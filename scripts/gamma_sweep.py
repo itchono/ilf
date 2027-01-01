@@ -3,6 +3,8 @@
 Runs the 15-point geometric gamma grid across ICCM, IQLaw, and ImpIlgen on the
 first N cases of a wide cases CSV, writing per-law wide-schema CSV checkpoints
 and logs, then aggregates per-(law, gamma) summaries and generates PDF plots.
+With ``--postprocess-only``, explicitly supplied ``--max-steps``/``--conv-tol``
+override metadata values; omitted settings fall back to ``metadata.json``.
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ def _law_choice(value: str) -> str:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments and resolve gamma/law defaults."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
         description=(
             "Run a gamma (LM damping) parametric sweep across ICCM, IQLaw, "
@@ -131,7 +134,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "existing per-law CSVs in --output-dir."
         ),
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
+
+    def _provided(option: str) -> bool:
+        return any(
+            token == option or token.startswith(option + "=")
+            for token in raw_argv
+        )
+
+    args.max_steps_provided = _provided("--max-steps")
+    args.conv_tol_provided = _provided("--conv-tol")
 
     if args.n_cases < 1:
         parser.error("--n-cases must be >= 1")
@@ -186,8 +198,14 @@ def main(
         summary_max_steps: int | None = args.max_steps
         summary_conv_tol: float | None = args.conv_tol
     else:
-        summary_max_steps = None
-        summary_conv_tol = None
+        # Only forward values explicitly supplied on the command line so
+        # omitted settings fall back to metadata.json.
+        summary_max_steps = (
+            args.max_steps if args.max_steps_provided else None
+        )
+        summary_conv_tol = (
+            args.conv_tol if args.conv_tol_provided else None
+        )
 
     result = _gamma_sweep.postprocess_gamma_sweep(
         output_dir,

@@ -264,6 +264,28 @@ def max_steps_note(max_steps: int) -> str:
     )
 
 
+def _gamma_grid_metadata(gammas: Sequence[float]) -> dict[str, Any]:
+    """Derive ``gamma_grid`` metadata (min/max/count/spacing) from values."""
+    values = [float(gamma) for gamma in gammas]
+    if not values:
+        raise ValueError("gammas must not be empty")
+    if any(not math.isfinite(value) or value <= 0.0 for value in values):
+        raise ValueError("gamma values must be positive and finite")
+    spacing = "custom"
+    if len(values) >= 2:
+        ordered = sorted(set(values))
+        if len(ordered) == len(values):
+            diffs = np.diff(np.log(np.asarray(ordered, dtype=float)))
+            if np.allclose(diffs, diffs[0], rtol=1e-9, atol=1e-12):
+                spacing = "geomspace"
+    return {
+        "spacing": spacing,
+        "min": float(min(values)),
+        "max": float(max(values)),
+        "count": len(values),
+    }
+
+
 def build_sweep_metadata(
     *,
     laws: Sequence[str],
@@ -274,32 +296,101 @@ def build_sweep_metadata(
     case_ids: Sequence[int],
     max_steps: int,
     conv_tol: float,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Build the sweep metadata dictionary written to ``metadata.json``."""
     law_list = [normalize_law(law) for law in laws]
+    gamma_list = [float(gamma) for gamma in gammas]
+    case_id_list = [int(case_id) for case_id in case_ids]
+    run_entry = {
+        "laws": law_list,
+        "gammas": gamma_list,
+        "cases_file": str(cases_source),
+        "n_cases_requested": int(n_cases_requested),
+        "n_cases_selected": int(n_cases_selected),
+        "case_ids": case_id_list,
+        "max_steps": int(max_steps),
+        "conv_tol": float(conv_tol),
+        "resume": bool(resume),
+    }
     return {
         "version": "1.0",
         "laws": law_list,
-        "gammas": [float(gamma) for gamma in gammas],
-        "gamma_grid": {
-            "spacing": "geomspace",
-            "min": float(GAMMA_MIN),
-            "max": float(GAMMA_MAX),
-            "count": int(GAMMA_COUNT),
-        },
+        "gammas": gamma_list,
+        "gamma_grid": _gamma_grid_metadata(gamma_list),
         "default_gammas": {
             law: float(LAW_DEFAULTS[law]) for law in LAW_NAMES
         },
         "cases_file": str(cases_source),
         "n_cases_requested": int(n_cases_requested),
         "n_cases_selected": int(n_cases_selected),
-        "case_ids": [int(case_id) for case_id in case_ids],
+        "case_ids": case_id_list,
         "conv_tol": float(conv_tol),
         "max_steps": int(max_steps),
         "main_mc_max_steps": int(MAIN_MC_MAX_STEPS_DEFAULT),
         "max_steps_note": max_steps_note(max_steps),
         "outputs": {law: f"gamma_{law}.csv" for law in law_list},
+        "runs": [run_entry],
     }
+
+
+def _merge_sweep_metadata(
+    existing: Mapping[str, Any],
+    new: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge prior resume metadata with a new run entry, preserving history."""
+    merged = dict(new)
+
+    merged_laws = [
+        str(law).strip().lower() for law in existing.get("laws", [])
+    ]
+    for law in new.get("laws", []):
+        law_key = str(law).strip().lower()
+        if law_key not in merged_laws:
+            merged_laws.append(law_key)
+    merged["laws"] = merged_laws
+    merged["outputs"] = {law: f"gamma_{law}.csv" for law in merged_laws}
+
+    existing_gammas = [float(gamma) for gamma in existing.get("gammas", [])]
+    merged_gammas = sorted(
+        set(existing_gammas) | {float(gamma) for gamma in new.get("gammas", [])}
+    )
+    merged["gammas"] = merged_gammas
+    merged["gamma_grid"] = _gamma_grid_metadata(merged_gammas)
+
+    merged_case_ids = [int(case_id) for case_id in existing.get("case_ids", [])]
+    for case_id in new.get("case_ids", []):
+        case_id_int = int(case_id)
+        if case_id_int not in merged_case_ids:
+            merged_case_ids.append(case_id_int)
+    merged["case_ids"] = merged_case_ids
+    merged["n_cases_selected"] = len(merged_case_ids)
+    merged["n_cases_requested"] = int(
+        max(
+            int(existing.get("n_cases_requested", 0)),
+            int(new.get("n_cases_requested", 0)),
+        )
+    )
+
+    existing_runs = existing.get("runs")
+    if isinstance(existing_runs, list):
+        history = list(existing_runs)
+    else:
+        history = [
+            {
+                "laws": existing.get("laws", []),
+                "gammas": existing.get("gammas", []),
+                "cases_file": existing.get("cases_file"),
+                "n_cases_requested": existing.get("n_cases_requested"),
+                "n_cases_selected": existing.get("n_cases_selected"),
+                "case_ids": existing.get("case_ids", []),
+                "max_steps": existing.get("max_steps"),
+                "conv_tol": existing.get("conv_tol"),
+            }
+        ]
+    history.extend(new.get("runs", []))
+    merged["runs"] = history
+    return merged
 
 
 def write_sweep_metadata(
@@ -1203,7 +1294,7 @@ class GammaSweepRunResult:
 
 
 def _append_log(path: Path, line: str) -> None:
-    """Append one line to a per-law sweep log."""
+    """Append one line to a per-law sweep log (created/truncated by caller)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(line.rstrip("\n") + "\n")
@@ -1272,6 +1363,7 @@ def run_gamma_sweep(
         raise ValueError("no cases selected from the cases source")
     case_ids = [round(float(value)) for value in selected[:, 0]]
     cases_source = str(cases) if isinstance(cases, (str, Path)) else "<array>"
+    existing_metadata = load_sweep_metadata(output_path) if resume else None
     metadata = build_sweep_metadata(
         laws=law_list,
         gammas=gamma_list,
@@ -1281,7 +1373,10 @@ def run_gamma_sweep(
         case_ids=case_ids,
         max_steps=max_steps_int,
         conv_tol=conv_tol_float,
+        resume=resume,
     )
+    if existing_metadata is not None:
+        metadata = _merge_sweep_metadata(existing_metadata, metadata)
     metadata_path = write_sweep_metadata(
         metadata_path_for(output_path), metadata
     )
@@ -1296,6 +1391,8 @@ def run_gamma_sweep(
         log_path = law_log_path(output_path, law_key)
         csv_paths[law_key] = csv_path
         log_paths[law_key] = log_path
+        if not resume:
+            log_path.write_text("", encoding="utf-8")
         if verbose:
             print(
                 f"=== Gamma sweep law={law_key} gammas={gamma_list} "
