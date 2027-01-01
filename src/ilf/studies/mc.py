@@ -38,6 +38,7 @@ from ilf.converters import (
 from ilf.guidance import ICCM, ImpIlgen, IQLaw
 from ilf.guidance.framework import DiscreteGuidance
 from ilf.nondim import MU_EARTH
+from ilf.orbit import propagate_lagrange_dim
 from ilf.sequence import ImpulseSequence
 from ilf.sim import propagate_discrete_guidance
 
@@ -259,22 +260,43 @@ def _safe_final_rp(
     impulses: ImpulseSequence,
     kep_ch: np.ndarray,
 ) -> float:
-    """Compute final post-impulse chaser periapsis radius in metres safely."""
+    """Compute final post-impulse chaser periapsis radius in metres safely.
+
+    Propagates the final state through the impulse sequence with the cached
+    dimensional Lagrange propagator. This avoids the per-sequence-length JIT
+    compilation that ``ImpulseSequence.pos_vel_at_impulses`` incurs when a
+    campaign or gamma sweep encounters many distinct impulse counts.
+    """
     try:
         if len(impulses) == 0:
             a0 = float(kep_ch[0])
             e0 = float(kep_ch[1])
             rp = a0 * (1.0 - e0)
             return rp if np.isfinite(rp) else math.nan
-        positions, velocities = impulses.pos_vel_at_impulses
-        pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-        vel = np.asarray(velocities, dtype=float).reshape(-1, 3)
-        if pos.shape[0] == 0:
+        times = np.asarray(impulses.impulse_times, dtype=float).reshape(-1)
+        vals = np.asarray(impulses.impulse_vals, dtype=float).reshape(-1, 3)
+        if times.size == 0:
             return math.nan
-        if not (np.all(np.isfinite(pos[-1])) and np.all(np.isfinite(vel[-1]))):
+        if not (np.all(np.isfinite(times)) and np.all(np.isfinite(vals))):
             return math.nan
-        cart = jnp.concatenate([jnp.asarray(pos[-1]), jnp.asarray(vel[-1])])
-        kep_final = np.asarray(cartesian_to_keplerian(cart, MU_EARTH), dtype=float)
+        waits = np.diff(times, prepend=0.0)
+        mu = float(impulses.mu)
+        r = jnp.asarray(impulses.r0, dtype=float)
+        v = jnp.asarray(impulses.v0, dtype=float)
+        for dt, dv in zip(waits, vals, strict=True):
+            r, v = propagate_lagrange_dim(
+                jnp.asarray(float(dt)), r, v, mu
+            )
+            v = v + jnp.asarray(dv, dtype=float)
+        if not (
+            np.all(np.isfinite(np.asarray(r)))
+            and np.all(np.isfinite(np.asarray(v)))
+        ):
+            return math.nan
+        cart = jnp.concatenate([r, v])
+        kep_final = np.asarray(
+            cartesian_to_keplerian(cart, MU_EARTH), dtype=float
+        )
         rp = float(kep_final[0] * (1.0 - kep_final[1]))
         return rp if np.isfinite(rp) else math.nan
     except Exception:  # noqa: BLE001 - diagnostic must not fail a case
