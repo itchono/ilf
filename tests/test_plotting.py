@@ -243,6 +243,66 @@ def test_plot_elements_two_by_three_grid_and_target(tmp_path):
         plot_elements(np.asarray(chaser.states))
 
 
+def test_plot_elements_wraps_angles_for_display_only():
+    times = np.array([0.0, 3600.0, 7200.0])
+    chaser_kep = np.tile(
+        np.array([7000e3, 0.01, 0.5, 0.3, 4.0, 0.0]), (times.size, 1)
+    )
+    chaser_kep[:, 5] = [-0.5, 1.0, 7.0]
+    target_kep = np.array([[7050e3, 0.02, 0.4, 2.8, 5.0, 6.6759]])
+    chaser = Trajectory(times=times, states=chaser_kep, state_type="kep")
+    target = Trajectory(
+        times=np.array([0.0]), states=target_kep, state_type="kep"
+    )
+
+    fig = plot_elements(chaser, state_type="kep", target=target)
+    for index in (3, 4, 5):
+        chaser_deg = fig.axes[index].lines[0].get_ydata()
+        target_deg = fig.axes[index].lines[1].get_ydata()
+        assert np.all((chaser_deg >= 0.0) & (chaser_deg < 360.0))
+        assert np.all((target_deg >= 0.0) & (target_deg < 360.0))
+    assert np.allclose(
+        fig.axes[5].lines[0].get_ydata(),
+        np.degrees(np.mod([-0.5, 1.0, 7.0], 2.0 * np.pi)),
+        atol=1e-9,
+    )
+    assert np.allclose(
+        fig.axes[5].lines[1].get_ydata(),
+        [np.degrees(np.mod(6.6759, 2.0 * np.pi))],
+        atol=1e-9,
+    )
+    assert "0, 360" in fig.axes[5].get_ylabel()
+    # Plotting wraps a display copy; stored trajectory states are untouched.
+    assert np.allclose(chaser.states[:, 5], [-0.5, 1.0, 7.0])
+    assert np.allclose(target.states[0, 5], 6.6759)
+    plt.close(fig)
+
+    chaser_mee = np.tile(
+        np.array([7000e3, 0.0, 0.0, 0.0, 0.0, 0.0]), (times.size, 1)
+    )
+    chaser_mee[:, 5] = [-0.2, 6.9, 12.0]
+    target_mee = np.array([[7050e3, 0.0, 0.0, 0.0, 0.0, 6.6759]])
+    chaser_m = Trajectory(times=times, states=chaser_mee, state_type="mee")
+    target_m = Trajectory(
+        times=np.array([0.0]), states=target_mee, state_type="mee"
+    )
+    fig_mee = plot_elements(chaser_m, state_type="mee", target=target_m)
+    assert np.allclose(
+        fig_mee.axes[5].lines[0].get_ydata(),
+        np.degrees(np.mod([-0.2, 6.9, 12.0], 2.0 * np.pi)),
+        atol=1e-9,
+    )
+    assert np.allclose(
+        fig_mee.axes[5].lines[1].get_ydata(),
+        [np.degrees(np.mod(6.6759, 2.0 * np.pi))],
+        atol=1e-9,
+    )
+    assert "L" in fig_mee.axes[5].get_ylabel()
+    assert "0, 360" in fig_mee.axes[5].get_ylabel()
+    assert np.allclose(chaser_m.states[:, 5], [-0.2, 6.9, 12.0])
+    plt.close(fig_mee)
+
+
 def test_plot_control_history():
     controls = np.array(
         [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
@@ -404,8 +464,19 @@ def test_robust_limits_percentiles_padding_log_and_clipping():
     assert empty.used_fallback
     assert (empty.lower, empty.upper) == (0.0, 1.0)
     assert "no finite data" in empty.annotation("y")
+    assert "fallback" in empty.annotation("y")
     empty_log = robust_limits([0.0, -2.0], log=True)
     assert empty_log.used_fallback and empty_log.lower > 0.0
+    assert "no positive finite data" in empty_log.annotation("y")
+    assert "fallback" in empty_log.annotation("y")
+
+    # Usable values can still hit fallback when padded bounds overflow.
+    max_float = np.finfo(float).max
+    with np.errstate(over="ignore"):
+        overflow = robust_limits([max_float, max_float])
+    assert overflow.n_finite == 2
+    assert overflow.used_fallback
+    assert "fallback" in overflow.annotation("x")
 
     for bad in ((150.0, 200.0), (-1.0, 50.0), (50.0, 50.0), (0.0, 101.0)):
         with pytest.raises(ValueError, match="percentiles"):

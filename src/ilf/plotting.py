@@ -70,14 +70,20 @@ class RobustLimits:
     def annotation(self, axis: str = "") -> str:
         """Return a compact note describing the limits and clipped counts."""
         prefix = f"{axis} " if axis else ""
-        if self.n_finite == 0 and self.used_fallback:
-            return f"{prefix}no finite data"
-        text = f"{prefix}p{self.lower_pct:g}-p{self.upper_pct:g}"
-        if self.n_clipped:
-            text += (
-                f" (clipped {self.n_clipped_low} low, "
-                f"{self.n_clipped_high} high)"
+        if self.n_finite == 0:
+            reason = (
+                "no positive finite data" if self.log else "no finite data"
             )
+            text = f"{prefix}{reason}"
+        else:
+            text = f"{prefix}p{self.lower_pct:g}-p{self.upper_pct:g}"
+            if self.n_clipped:
+                text += (
+                    f" (clipped {self.n_clipped_low} low, "
+                    f"{self.n_clipped_high} high)"
+                )
+        if self.used_fallback:
+            text += " (fallback limits)"
         return text
 
 
@@ -322,6 +328,18 @@ def _coerce_trajectory(
     )
 
 
+_ANGLE_KEYS = {
+    "kep": ("raan", "argp", "nu"),
+    "mee": ("L",),
+}
+
+
+def _wrap_display_angles(values: Any) -> np.ndarray:
+    """Wrap angles in radians to ``[0, 2*pi)`` for display only."""
+    wrapped = np.mod(np.asarray(values, dtype=float), 2.0 * np.pi)
+    return np.where(wrapped >= 2.0 * np.pi, 0.0, wrapped)
+
+
 def _element_specs(display: str) -> list[tuple[str, str, float]]:
     """Return (key, label, scale) specs for an element grid display."""
     if display == "kep":
@@ -330,9 +348,9 @@ def _element_specs(display: str) -> list[tuple[str, str, float]]:
             ("a", "a (km)", 1e-3),
             ("e", "e", 1.0),
             ("i", "i (deg)", deg),
-            ("raan", r"$\Omega$ (deg)", deg),
-            ("argp", r"$\omega$ (deg)", deg),
-            ("nu", r"$\nu$ (deg)", deg),
+            ("raan", r"$\Omega$ (deg, [0, 360))", deg),
+            ("argp", r"$\omega$ (deg, [0, 360))", deg),
+            ("nu", r"$\nu$ (deg, [0, 360))", deg),
         ]
     return [
         ("a", "a (km)", 1e-3),
@@ -340,7 +358,7 @@ def _element_specs(display: str) -> list[tuple[str, str, float]]:
         ("g", "g", 1.0),
         ("h", "h", 1.0),
         ("k", "k", 1.0),
-        ("L", r"$L$ (deg)", 180.0 / np.pi),
+        ("L", r"$L$ (deg, [0, 360))", 180.0 / np.pi),
     ]
 
 
@@ -387,6 +405,13 @@ def plot_elements(
     -------
     matplotlib.figure.Figure
         Figure containing six element axes.
+
+    Notes
+    -----
+    Angular elements (Keplerian ``raan``, ``argp``, ``nu``; MEE ``L``) are
+    wrapped to ``[0, 2*pi)`` (displayed in degrees as ``[0, 360)``) for both
+    chaser and target so mixed converter conventions stay aligned. Only the
+    plotted display values are transformed; trajectory data are unchanged.
     """
     apply_style()
     traj = _coerce_trajectory(trajectory, times, state_type, name="trajectory")
@@ -399,6 +424,9 @@ def plot_elements(
 
     history = traj.element_history(display)
     specs = _element_specs(display)
+    angle_keys = _ANGLE_KEYS[display]
+    for key in angle_keys:
+        history[key] = _wrap_display_angles(history[key])
 
     target_history = None
     if target is not None:
@@ -411,6 +439,8 @@ def plot_elements(
             name="target",
         )
         target_history = target_traj.element_history(display)
+        for key in angle_keys:
+            target_history[key] = _wrap_display_angles(target_history[key])
 
     fig, axes = plt.subplots(2, 3, figsize=FIG_LARGE, sharex=True)
     axes_flat = axes.ravel()
