@@ -103,15 +103,19 @@ NumPy) so returned results do not alias caller state.
 ### Plotting and headless behavior
 
 `ilf.plotting` provides `FIG_SMALL = (3.5, 2.5)`, `FIG_LARGE = (7.0, 5.0)`, a bundled
-`plotstyle.mplstyle`, and shared helpers `apply_style`, `finish_figure`, `plot_elements`,
-`plot_clf`, `plot_impulse_stem`, `plot_trajectory_3d`, and `plot_control_history`.
-Element-grid figures use the standard 2×3 layout (`plot_elements`, `FIG_LARGE`); there are
-no 3×3 grids. Helpers accept SI inputs, save PDFs at 300 dpi with `bbox_inches="tight"`, and
-close figures by default. `show=True` is an explicit opt-in and is the only place
-`plt.show()` is called; all scripts select the non-interactive Agg backend and never block
-on display. The legacy `ImpulseSequence.plot_trajectory(t)` call without `save_path` still
-warns and shows interactively to preserve backward compatibility; scripts always pass
-`save_path` and `show=False`.
+`plotstyle.mplstyle`, shared plotting helpers (`apply_style`, `finish_figure`,
+`plot_elements`, `plot_clf`, `plot_impulse_stem`, `plot_trajectory_3d`,
+`plot_control_history`), and robust-range helpers (`DEFAULT_PLOT_PERCENTILES`, `RobustLimits`,
+`robust_limits`, `validate_percentiles`, `parse_percentiles`). `plot_trajectory_3d` hides
+axes, ticks, labels, panes, and grid lines (`set_axis_off()`) for a decluttered 3D view while
+keeping the trajectory, Earth wireframe, target, impulses, and time colorbar. Element-grid
+figures use the standard 2×3 layout (`plot_elements`, `FIG_LARGE`); there are no 3×3 grids.
+Helpers accept SI inputs, save PDFs at 300 dpi with `bbox_inches="tight"`, and close figures
+by default. `show=True` is an explicit opt-in and is the only place `plt.show()` is called;
+all scripts select the non-interactive Agg backend and never block on display. The legacy
+`ImpulseSequence.plot_trajectory(t)` call without `save_path` still warns and shows
+interactively to preserve backward compatibility; scripts always pass `save_path` and
+`show=False`.
 
 ### J2 dynamics and propagation
 
@@ -210,6 +214,13 @@ Taxonomy categories are `max_steps_near_tol`, `max_steps_stalled`, `nonfinite`, 
 `clf_growth`, `huge_dv`, `huge_tof`, `near_singular`, and `final_rp_below_rp_min`
 (thresholds configurable on the CLI). `summary.csv` column names are unique: status counts
 cover `n_nonfinite`/`n_exception` once and category columns cover the remaining flags.
+Aggregate plots use robust percentile axis bounds (default 0.5–99.5, configurable with
+`--plot-percentiles LOWER,UPPER`) so extreme runs do not flatten trends: log axes are used
+for ToF/dv distributions, the ToF ECDF, initial-CLF scatter, and the estimator ratio panel;
+per-law failure-rate curves use adaptive y-limits; clipped ranges/counts are annotated on
+the figures (boxplot fliers hidden). `est_dv_vs_actual.pdf` pairs a hexbin with ideal line and
+±1σ geometric wedge with a log-ratio histogram and scaled normal fit. Plot bounds/annotations
+do not alter computed summary statistics or CSV data.
 
 `scripts/gamma_sweep.py` (`ilf.studies.gamma_sweep`) runs a shared geometric gamma grid
 (default 15 points, `np.geomspace(5, 2000, 15)`) across laws on the first `--n-cases`
@@ -224,7 +235,11 @@ starts fresh metadata and truncates the per-law log. `summary.csv` has one row p
 supplied gammas. `--postprocess-only` regenerates summaries/plots from existing checkpoint
 CSVs; explicitly supplied `--max-steps`/`--conv-tol` override metadata values, otherwise
 metadata values are used. Plots are per-law `eta_tof`, `eta_dv`, `eta_ratios`,
-`dv_tof_scatter`, `success`, and a combined `eta` PDF.
+`dv_tof_scatter`, `success`, and a combined `eta` PDF. Metric panels use robust percentile
+y-bounds (default 0.5–99.5 via `--plot-percentiles`) with log y-axes for ToF/Δv/ratios and a
+log–log ToF–Δv scatter; clipped ranges/counts are annotated, and success curves label
+`converged/N` per gamma with the overall rate in the title. Plot bounds do not change
+computed summary statistics.
 
 ## Setup
 
@@ -297,11 +312,16 @@ python scripts/gamma_sweep.py --postprocess-only --law iccm \
 Script outputs:
 
 - `impilgen.py`: concise stdout metrics and, when impulses are produced,
-  `impilgen_trajectory.pdf` in `--output-dir` (no LaTeX table; no blocking display).
-- `iqlaw.py`, `iccm.py`, `hohmann_transfer.py`: concise stdout metrics, a LaTeX impulse table
-  (`iqlaw_table.tex`, `iccm_table.tex`, `hohmann_table.tex`; the IQLaw and ICCM tables include
-  the CLF column), and a 3D trajectory PDF (`iqlaw_trajectory.pdf`, `iccm_trajectory.pdf`,
-  `hohmann_trajectory.pdf`) in `--output-dir` (no blocking display).
+  `impilgen_trajectory.pdf`, `impilgen_elements.pdf` (2×3 MEE grid, chaser vs target), and
+  `impilgen_impulses.pdf` (ball-and-stick stem) in `--output-dir` (no LaTeX table; no
+  blocking display).
+- `iqlaw.py`, `iccm.py`: concise stdout metrics, a LaTeX impulse table
+  (`iqlaw_table.tex`, `iccm_table.tex`; both include the CLF column), and headless
+  `*_trajectory.pdf`, `*_elements.pdf` (2×3 MEE for IQLaw, Keplerian for ICCM, chaser vs
+  target), and `*_impulses.pdf` (ball-and-stick stem) in `--output-dir` (no blocking
+  display).
+- `hohmann_transfer.py`: concise stdout metrics, `hohmann_table.tex`, and
+  `hohmann_trajectory.pdf` in `--output-dir` (no blocking display).
 - `iqlaw_rendezvous.py`: `rendezvous_<mode>_table.tex` and trajectory/elements/phase/impulses
   PDFs in `--output-dir`.
 - `j2_discrete_sim.py`: 4-page `j2_results.pdf` (2×3 MEE elements, CLF, impulses, 3D
