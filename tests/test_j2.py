@@ -830,6 +830,25 @@ def test_j2_sim_propagation_failure_stops_and_is_not_converged():
     )
 
 
+def test_j2_sim_initial_convergence_no_impulses():
+    mee0 = keplerian_to_mee(KEP0_CHASER)
+    result = propagate_discrete_guidance_j2(
+        _paper_iqlaw(),
+        mee0,
+        mee0,
+        conv_tol=1e-6,
+        max_steps=3,
+        j2_enabled=False,
+        propagate_target=False,
+    )
+    assert len(result.sequence) == 0
+    assert np.asarray(result.sequence.impulse_times).shape == (0,)
+    assert np.asarray(result.sequence.impulse_vals).shape == (0, 3)
+    assert np.asarray(result.clf_values).shape == (1,)
+    assert result.extras["steps_executed"] == 0
+    assert result.extras["converged"] is True
+
+
 def test_j2_sim_validates_adaptive_parameters():
     mee0 = keplerian_to_mee(KEP0_CHASER)
     meet = keplerian_to_mee(KEP0_TARGET)

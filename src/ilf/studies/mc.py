@@ -14,7 +14,10 @@ periapsis radius in **metres** (``rp = a * (1 - e)`` computed from the final
 Cartesian state; NaN when it cannot be computed).
 
 Status values are ``converged``, ``max_steps``, ``nonfinite``, and
-``exception``. Exceptions and non-finite solver outputs are recorded as rows
+``exception``. ``nonfinite`` covers solver outputs containing non-finite
+values and runs where the simulator excluded a non-finite step and stopped
+before ``max_steps`` without converging (fewer executed steps than
+``max_steps``). Exceptions and non-finite solver outputs are recorded as rows
 with NaN metrics and a failure reason without aborting the campaign.
 """
 
@@ -328,7 +331,9 @@ def run_case_detailed(
     -------
     CaseSimulation
         Result plus raw ``ImpulseSequence`` and CLF values when the run
-        produced finite output; ``None`` on exception/non-finite outcomes.
+        produced finite output; a run that stopped early after excluding a
+        non-finite step retains its finite prefix history. History is ``None``
+        on exceptions or raw non-finite arrays.
     """
     if max_steps < 1:
         raise ValueError("max_steps must be >= 1")
@@ -367,6 +372,24 @@ def run_case_detailed(
         )
 
     n_steps = int(times.size)
+    initial_clf = float(clf_arr[0])
+    final_clf = float(clf_arr[-1])
+    converged = bool(np.isfinite(final_clf) and final_clf <= conv_tol)
+    if not converged and n_steps < max_steps:
+        # The simulator scan pads to max_steps, so a non-converged run with
+        # fewer steps stopped after excluding a non-finite step.
+        return CaseSimulation(
+            result=CaseResult(
+                status="nonfinite",
+                failure_reason=(
+                    f"non-finite step at index {n_steps} excluded; "
+                    f"final_clf {final_clf:.3e} >= conv_tol {conv_tol:.3e}"
+                ),
+            ),
+            impulses=impulses,
+            clf_values=clf_arr,
+        )
+
     if n_steps > 0:
         dvs = np.linalg.norm(vals, axis=1)
         total_dv = float(np.sum(dvs))
@@ -377,9 +400,6 @@ def run_case_detailed(
         total_tof = 0.0
         max_impulse_dv = 0.0
 
-    initial_clf = float(clf_arr[0])
-    final_clf = float(clf_arr[-1])
-    converged = bool(np.isfinite(final_clf) and final_clf < conv_tol)
     status = "converged" if converged else "max_steps"
     if converged:
         failure_reason = ""

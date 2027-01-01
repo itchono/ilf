@@ -1539,23 +1539,17 @@ def generate_problem_case_figures(
     """
     Re-run and plot up to ``max_cases`` representative problem rows.
 
-    Rows are selected round-robin across figure-priority categories, with
-    each row used at most once. Simulation or plotting errors are reported
-    and skipped without failing postprocessing.
+    One representative row per law is seeded first (using the figure-priority
+    categories) so all available laws are represented, then remaining rows are
+    selected round-robin across figure-priority categories, with each row used
+    at most once. Simulation or plotting errors are reported and skipped
+    without failing postprocessing.
     """
     if max_cases <= 0 or table.n == 0 or not np.any(analysis.problem_mask):
         return []
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    buckets: dict[str, list[int]] = {
-        category: [
-            index
-            for index in range(table.n)
-            if category in analysis.categories[index]
-        ]
-        for category in PROBLEM_CATEGORY_ORDER
-    }
     priority = [
         *FIGURE_CATEGORY_PRIORITY,
         *[
@@ -1564,20 +1558,49 @@ def generate_problem_case_figures(
             if category not in FIGURE_CATEGORY_PRIORITY
         ],
     ]
+    laws = _law_order(table.law)
+    row_laws = table.law
+    buckets: dict[str, list[int]] = {
+        category: [] for category in PROBLEM_CATEGORY_ORDER
+    }
+    law_buckets: dict[str, dict[str, list[int]]] = {
+        law_key: {category: [] for category in PROBLEM_CATEGORY_ORDER}
+        for law_key in laws
+    }
+    for index, row_categories in enumerate(analysis.categories):
+        if not row_categories:
+            continue
+        law_key = str(row_laws[index]).strip().lower()
+        for category in row_categories:
+            buckets[category].append(index)
+            if law_key in law_buckets:
+                law_buckets[law_key][category].append(index)
+
     selected: list[tuple[int, str]] = []
     seen: set[int] = set()
+
+    def take_one(bucket: list[int], category: str) -> bool:
+        while bucket:
+            index = bucket.pop(0)
+            if index in seen:
+                continue
+            seen.add(index)
+            selected.append((index, category))
+            return True
+        return False
+
+    for law_key in laws:
+        if len(selected) >= max_cases:
+            break
+        for category in priority:
+            if take_one(law_buckets[law_key][category], category):
+                break
+
     while len(selected) < max_cases:
         progressed = False
         for category in priority:
-            bucket = buckets[category]
-            while bucket:
-                index = bucket.pop(0)
-                if index in seen:
-                    continue
-                seen.add(index)
-                selected.append((index, category))
+            if take_one(buckets[category], category):
                 progressed = True
-                break
             if len(selected) >= max_cases:
                 break
         if not progressed:

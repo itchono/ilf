@@ -266,16 +266,39 @@ def test_run_case_converts_states_for_each_law(monkeypatch):
 
 
 def test_run_case_status_classification_for_max_steps_and_nonfinite(monkeypatch):
+    full_sequence = ImpulseSequence(
+        r0=jnp.zeros(3),
+        v0=jnp.zeros(3),
+        impulse_times=jnp.array([10.0, 20.0]),
+        impulse_vals=jnp.array([[1.0, 0.0, 0.0], [0.5, 0.0, 0.0]]),
+        mu=MU_EARTH,
+    )
     monkeypatch.setattr(
         mc,
         "propagate_discrete_guidance",
-        lambda **_: (_empty_sequence(), jnp.array([1.0, 0.25])),
+        lambda **_: (full_sequence, jnp.array([1.0, 0.5, 0.25])),
     )
-    result = mc.run_case(mc.build_guidance("iccm"), STATE_CH, STATE_TG)
+    result = mc.run_case(
+        mc.build_guidance("iccm"), STATE_CH, STATE_TG, max_steps=2
+    )
     assert result.status == "max_steps"
     assert result.converged is False
     assert "final_clf" in result.failure_reason
     assert result.final_clf == pytest.approx(0.25)
+    assert result.num_steps == 2
+
+    # Non-converged with fewer executed steps than max_steps means the
+    # simulator excluded a non-finite step and stopped early.
+    monkeypatch.setattr(
+        mc,
+        "propagate_discrete_guidance",
+        lambda **_: (_empty_sequence(), jnp.array([1.0])),
+    )
+    result = mc.run_case(mc.build_guidance("iccm"), STATE_CH, STATE_TG)
+    assert result.status == "nonfinite"
+    assert result.converged is False
+    assert "non-finite step at index 0" in result.failure_reason
+    assert math.isnan(result.total_dv)
 
     bad_sequence = ImpulseSequence(
         r0=jnp.zeros(3),

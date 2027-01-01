@@ -320,6 +320,33 @@ def test_rendezvous_sim_phasing_smoke():
     )
 
 
+def test_rendezvous_sim_initial_convergence_no_impulses():
+    mee0 = keplerian_to_mee(KEP0_CHASER)
+    guidance = IQLaw(
+        params={
+            "woe": np.ones(5),
+            "kp": 100.0,
+            "wp": 1.0,
+            "rp_min": 6878e3,
+            "deadband": np.zeros(5),
+        },
+        gamma=100.0,
+    )
+    result = propagate_discrete_guidance_rendezvous(
+        guidance,
+        initial_state=mee0,
+        target_state=mee0,
+        conv_tol=1e-6,
+        max_steps=3,
+    )
+    assert len(result.sequence) == 0
+    assert np.asarray(result.sequence.impulse_times).shape == (0,)
+    assert np.asarray(result.sequence.impulse_vals).shape == (0, 3)
+    assert np.asarray(result.clf_values).shape == (1,)
+    assert result.extras["steps_executed"] == 0
+    assert result.extras["converged"] is True
+
+
 def test_rendezvous_config_modes_and_validation():
     hybrid = RendezvousConfig.from_mode("hybrid")
     assert hybrid.phasing_during_iqlaw is True
