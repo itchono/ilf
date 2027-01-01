@@ -1622,24 +1622,26 @@ def _plot_est_dv_vs_actual(
                                     color="tab:red",
                                     alpha=0.18,
                                     label=(
-                                        r"$\mu_g \pm 1\sigma_g$ "
-                                        rf"($\sigma_g$={gsd:.2f})"
+                                        rf"$\pm1\sigma_{{\ln}}$"
+                                        rf" (GSD={gsd:.2f})"
                                     ),
                                 )
                         ax_scatter.set_xlim(limits.lower, limits.upper)
                         ax_scatter.set_ylim(limits.lower, limits.upper)
                         ax_scatter.legend(
-                            fontsize=6.5,
+                            fontsize=6.0,
                             loc="lower right",
                             frameon=True,
                             facecolor="white",
                             framealpha=0.85,
                             edgecolor="none",
+                            handlelength=1.2,
+                            handletextpad=0.4,
                         )
                         clipped = int(x.size - np.sum(inside))
                         _add_note(
                             ax_scatter,
-                            f"p{lower_pct:g}-p{upper_pct:g} axes; "
+                            f"p{lower_pct:g}-p{upper_pct:g} axes\n"
                             f"{clipped} pts outside view",
                             x=0.03,
                             y=0.03,

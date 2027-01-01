@@ -2,6 +2,7 @@
 
 import csv
 import importlib.util
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +173,25 @@ def _write_wide_csv(path: Path, rows: list[list[Any]]) -> Path:
         writer.writerow(mc.WIDE_CSV_COLUMNS)
         writer.writerows(rows)
     return path
+
+
+def _capture_pdf_pages(monkeypatch) -> list[Any]:
+    """Replace PdfPages with a context manager that keeps figures in memory."""
+    captured: list[Any] = []
+
+    class _FakePdfPages:
+        def __init__(self, path: Any, *args: Any, **kwargs: Any) -> None:
+            self.path = path
+
+        def savefig(self, fig: Any, **kwargs: Any) -> None:
+            captured.append(fig)
+
+    @contextmanager
+    def _factory(path: Any, *args: Any, **kwargs: Any):
+        yield _FakePdfPages(path)
+
+    monkeypatch.setattr(postprocess_lib, "PdfPages", _factory)
+    return captured
 
 
 def _write_legacy_csv(path: Path, lines: list[str]) -> Path:
@@ -453,6 +473,199 @@ def test_wide_plots_use_robust_limits_and_annotate_clipping(
     fig = captured["ecdf.pdf"]
     assert fig.axes[0].get_xlim()[1] < 1e5
     assert fig.axes[1].get_xlim()[1] < 1e4
+    plt.close(fig)
+
+
+def test_plot_failure_rate_adaptive_ylimits_and_log_x():
+    from matplotlib import pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    x = np.arange(100, dtype=float)
+    mask = np.ones(x.shape, dtype=bool)
+    fail_rare = np.zeros(x.shape, dtype=bool)
+    fail_rare[50] = True
+    fail_common = np.zeros(x.shape, dtype=bool)
+    fail_common[40:60] = True
+
+    fig_rare, ax_rare = plt.subplots()
+    postprocess_lib._plot_failure_rate(
+        ax_rare,
+        x,
+        fail_rare,
+        "x",
+        law_masks={"iccm": mask},
+        laws=["iccm"],
+    )
+    assert ax_rare.get_xscale() == "linear"
+    assert ax_rare.get_ylim() == pytest.approx((0.0, 0.12))
+    assert isinstance(
+        ax_rare.yaxis.get_major_formatter(), PercentFormatter
+    )
+    plt.close(fig_rare)
+
+    fig_common, ax_common = plt.subplots()
+    postprocess_lib._plot_failure_rate(
+        ax_common,
+        x,
+        fail_common,
+        "x",
+        law_masks={"iccm": mask},
+        laws=["iccm"],
+    )
+    assert ax_common.get_ylim() == pytest.approx((0.0, 1.0))
+    plt.close(fig_common)
+
+    fig_zero, ax_zero = plt.subplots()
+    postprocess_lib._plot_failure_rate(
+        ax_zero,
+        x,
+        np.zeros(x.shape, dtype=bool),
+        "x",
+        law_masks={"iccm": mask},
+        laws=["iccm"],
+    )
+    assert ax_zero.get_ylim() == pytest.approx((0.0, 0.05))
+    plt.close(fig_zero)
+
+    # Log-x curves use log-space deciles and ignore non-positive inputs.
+    x_log = np.concatenate([[-2.0, 0.0], np.geomspace(1e-2, 1e2, 100)])
+    fail_log = np.zeros(x_log.shape, dtype=bool)
+    fail_log[:2] = True
+    fail_log[52] = True
+    mask_log = np.ones(x_log.shape, dtype=bool)
+    fig_log, ax_log = plt.subplots()
+    postprocess_lib._plot_failure_rate(
+        ax_log,
+        x_log,
+        fail_log,
+        "Initial CLF",
+        law_masks={"iccm": mask_log},
+        laws=["iccm"],
+        log_x=True,
+    )
+    assert ax_log.get_xscale() == "log"
+    assert ax_log.get_xlim()[0] > 0.0
+    assert ax_log.get_ylim() == pytest.approx((0.0, 0.12))
+    assert ax_log.lines[0].get_xdata().size > 0
+    assert np.all(
+        (ax_log.lines[0].get_xdata() >= 1e-2)
+        & (ax_log.lines[0].get_xdata() <= 1e2)
+    )
+    plt.close(fig_log)
+
+
+def test_initial_clf_plot_robust_log_bounds_and_notes(tmp_path, monkeypatch):
+    from matplotlib import pyplot as plt
+
+    rows = [
+        _success_row(
+            case_id,
+            "iccm",
+            200.0,
+            total_dv=1000.0 + 5.0 * case_id,
+            initial_clf=0.2 + 0.003 * case_id,
+            final_rp=6900e3,
+        )
+        for case_id in range(1, 201)
+    ]
+    rows.append(
+        _success_row(
+            999,
+            "iccm",
+            200.0,
+            total_dv=1e9,
+            initial_clf=1e6,
+            final_rp=6900e3,
+        )
+    )
+    path = _write_wide_csv(tmp_path / "clf_outlier.csv", rows)
+    table = postprocess_lib.load_wide_runs(path)
+    captured = _capture_pdf_pages(monkeypatch)
+    postprocess_lib._plot_initial_clf_vs_dv(
+        table, ["iccm"], tmp_path / "initial_clf_vs_dv.pdf"
+    )
+    assert len(captured) == 1
+    ax = captured[0].axes[0]
+    assert ax.get_xscale() == "log"
+    x_lo, x_hi = ax.get_xlim()
+    y_lo, y_hi = ax.get_ylim()
+    assert 0.0 < x_lo < x_hi < 10.0
+    assert y_lo == pytest.approx(0.0)
+    assert y_hi < 1e5
+    notes = [text.get_text() for text in ax.texts]
+    assert any("p0.5-p99.5" in note and "clipped" in note for note in notes)
+    assert any("x p0.5-p99.5" in note for note in notes)
+    assert any("y p0.5-p99.5" in note for note in notes)
+    assert ax.collections
+    plt.close(captured[0])
+
+
+def test_est_dv_plot_ratio_panel_wedge_and_labels(tmp_path, monkeypatch):
+    from matplotlib import pyplot as plt
+
+    dv_est = float(
+        postprocess_lib.estimate_dv_ms(CH_BASE[None, :], TG_BASE[None, :])[0]
+    )
+    ratios = np.exp(np.linspace(-0.35, 0.35, 60))
+    rows = [
+        _success_row(
+            case_id,
+            "iccm",
+            200.0,
+            total_dv=float(dv_est / ratio),
+            final_rp=6900e3,
+        )
+        for case_id, ratio in enumerate(ratios, start=1)
+    ]
+    path = _write_wide_csv(tmp_path / "est_dv.csv", rows)
+    table = postprocess_lib.load_wide_runs(path)
+    captured = _capture_pdf_pages(monkeypatch)
+    postprocess_lib._plot_est_dv_vs_actual(
+        table, ["iccm"], tmp_path / "est_dv_vs_actual.pdf"
+    )
+    assert len(captured) == 1
+    fig = captured[0]
+    ax_scatter = next(
+        ax for ax in fig.axes if "est_dv_go vs actual" in ax.get_title()
+    )
+    ax_ratio = next(
+        ax for ax in fig.axes if "log ratio distribution" in ax.get_title()
+    )
+
+    assert ax_scatter.get_xscale() == "linear"
+    assert ax_scatter.get_yscale() == "linear"
+    assert len(ax_scatter.collections) >= 2  # hexbin + wedge fill
+    legend = ax_scatter.get_legend()
+    assert legend is not None
+    legend_labels = [text.get_text() for text in legend.get_texts()]
+    assert any("Ideal" in label for label in legend_labels)
+    expected_gsd = float(np.exp(np.std(np.log(ratios))))
+    wedge_labels = [label for label in legend_labels if "GSD" in label]
+    assert len(wedge_labels) == 1
+    assert f"GSD={expected_gsd:.2f}" in wedge_labels[0]
+    assert r"\sigma_{\ln}" in wedge_labels[0]
+    assert "sigma_g" not in wedge_labels[0]
+    scatter_notes = [text.get_text() for text in ax_scatter.texts]
+    assert any("GSD=" in note for note in scatter_notes)
+    assert any(
+        "p0.5-p99.5" in note and "outside view" in note
+        for note in scatter_notes
+    )
+
+    # Ratio panel is a linear histogram of ln(ratio), not a log axis.
+    assert ax_ratio.get_xscale() == "linear"
+    assert "ln(" in ax_ratio.get_xlabel()
+    assert "Frequency" in ax_ratio.get_ylabel()
+    assert len(ax_ratio.patches) > 0
+    ratio_legend = ax_ratio.get_legend()
+    assert ratio_legend is not None
+    ratio_labels = [text.get_text() for text in ratio_legend.get_texts()]
+    assert any("Normal fit" in label for label in ratio_labels)
+    assert len(ax_ratio.lines) >= 2
+    log_lo, log_hi = ax_ratio.get_xlim()
+    assert -1.0 < log_lo < log_hi < 1.0
+    ratio_notes = [text.get_text() for text in ax_ratio.texts]
+    assert any("p0.5-p99.5" in note for note in ratio_notes)
     plt.close(fig)
 
 

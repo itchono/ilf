@@ -110,6 +110,8 @@ NumPy) so returned results do not alias caller state.
 axes, ticks, labels, panes, and grid lines (`set_axis_off()`) for a decluttered 3D view while
 keeping the trajectory, Earth wireframe, target, impulses, and time colorbar. Element-grid
 figures use the standard 2×3 layout (`plot_elements`, `FIG_LARGE`); there are no 3×3 grids.
+Angular elements (Keplerian `raan`, `argp`, `nu`; MEE `L`) are wrapped to `[0, 360)` for
+display only, for both chaser and target, so mixed converter conventions stay aligned.
 Helpers accept SI inputs, save PDFs at 300 dpi with `bbox_inches="tight"`, and close figures
 by default. `show=True` is an explicit opt-in and is the only place `plt.show()` is called;
 all scripts select the non-interactive Agg backend and never block on display. The legacy
@@ -214,13 +216,19 @@ Taxonomy categories are `max_steps_near_tol`, `max_steps_stalled`, `nonfinite`, 
 `clf_growth`, `huge_dv`, `huge_tof`, `near_singular`, and `final_rp_below_rp_min`
 (thresholds configurable on the CLI). `summary.csv` column names are unique: status counts
 cover `n_nonfinite`/`n_exception` once and category columns cover the remaining flags.
-Aggregate plots use robust percentile axis bounds (default 0.5–99.5, configurable with
-`--plot-percentiles LOWER,UPPER`) so extreme runs do not flatten trends: log axes are used
-for ToF/dv distributions, the ToF ECDF, initial-CLF scatter, and the estimator ratio panel;
-per-law failure-rate curves use adaptive y-limits; clipped ranges/counts are annotated on
-the figures (boxplot fliers hidden). `est_dv_vs_actual.pdf` pairs a hexbin with ideal line and
-±1σ geometric wedge with a log-ratio histogram and scaled normal fit. Plot bounds/annotations
-do not alter computed summary statistics or CSV data.
+Wide-mode aggregate plots use robust percentile axis bounds (default 0.5–99.5,
+configurable with `--plot-percentiles LOWER,UPPER`; the option applies to wide mode only
+and legacy 16/18-column postprocessing keeps its fixed filters and legacy plots) so
+extreme runs do not flatten trends. Log axes are used only for ToF ECDF/distributions
+(ToF x-axis with geometric histogram bins and log box y-axis; Δv remains linear including
+zero) and initial-CLF x-axes (`initial_clf_vs_dv.pdf` and the initial-CLF failure-rate
+panel, which bins in log space). The `est_dv_vs_actual.pdf` ratio panel is a linear
+histogram of `ln(ratio)`, not a log axis.
+Per-law failure-rate curves use adaptive y-limits; clipped ranges/counts are annotated
+on the figures (boxplot fliers hidden). `est_dv_vs_actual.pdf` pairs a linear-axis hexbin
+with an ideal line and a `±1σ_ln` geometric wedge (labeled with GSD) with the linear
+`ln(ratio)` histogram and scaled normal fit. Plot bounds/annotations do not alter computed
+summary statistics or CSV data.
 
 `scripts/gamma_sweep.py` (`ilf.studies.gamma_sweep`) runs a shared geometric gamma grid
 (default 15 points, `np.geomspace(5, 2000, 15)`) across laws on the first `--n-cases`
