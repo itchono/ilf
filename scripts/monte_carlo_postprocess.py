@@ -1,59 +1,68 @@
-"""Postprocess Monte Carlo ICCM CSV results.
+"""Postprocess legacy or wide Monte Carlo CSV results.
 
-Reads either the legacy 16-column CSV or the extended 18-column CSV written by
-``scripts/monte_carlo.py``, filters out failed / outlier runs, estimates the
-Q-law delta-v to go for each run, prints summary statistics, and writes
-``mc_results.pdf`` and ``mc_est.pdf`` next to the input CSV.
-
-Ported from the postprocessing block of the legacy ``scripts/monte_carlo_prev.py``.
+Auto-detects the legacy 16/18-column format (preserving the historical
+``total_dv < 4000`` / ``initial_lyapunov_value < 1`` filters and
+``mc_results.pdf``/``mc_est.pdf`` outputs) versus the wide campaign format
+(per-law summaries, failure taxonomy, ``problem_cases.csv``, aggregate
+diagnostic PDFs, and bounded detailed problem-case PDFs).
 """
 
+from __future__ import annotations
+
 import argparse
+import math
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import matplotlib
-import numpy as np
 
 matplotlib.use("Agg")
 
-import jax
-import jax.numpy as jnp
-from matplotlib import pyplot as plt
+from ilf.studies import postprocess as _postprocess
 
-from ilf.converters import keplerian_to_mee
-from ilf.guidance.qlaw import est_dv_go
-from ilf.nondim import LU, TU, nondimensionalize_elements
-
-LEGACY_COLUMNS = [
-    "ch_a",
-    "ch_e",
-    "ch_i",
-    "ch_raan",
-    "ch_argp",
-    "ch_nu",
-    "tg_a",
-    "tg_e",
-    "tg_i",
-    "tg_raan",
-    "tg_argp",
-    "tg_nu",
-    "total_dv",
-    "total_tof",
-    "num_steps",
-    "initial_lyapunov_value",
-]
-EXTENDED_COLUMNS = [*LEGACY_COLUMNS, "converged", "final_clf"]
-REQUIRED_COLUMNS = LEGACY_COLUMNS
+LEGACY_COLUMNS = _postprocess.LEGACY_COLUMNS
+EXTENDED_COLUMNS = _postprocess.EXTENDED_COLUMNS
+REQUIRED_COLUMNS = _postprocess.REQUIRED_COLUMNS
 
 
-def parse_input_path(argv: Sequence[str] | None = None) -> Path:
-    """Parse CLI arguments and return the input CSV path."""
+def column_indices(columns: list[str]) -> dict[str, int]:
+    """Map column names to column indices."""
+    return _postprocess.column_indices(columns)
+
+
+def load_runs(path: Path) -> tuple[list[str], Any]:
+    """Load a legacy or extended numeric CSV (backward-compatible alias)."""
+    return _postprocess.load_legacy_runs(path)
+
+
+def select_valid_runs(columns: list[str], data: Any) -> tuple[Any, Any]:
+    """Apply legacy finite / dv / CLF filters (backward-compatible alias)."""
+    return _postprocess.select_legacy_valid_runs(columns, data)
+
+
+def estimate_dv_ms(ch_kep: Any, tg_kep: Any) -> Any:
+    """Estimate Q-law delta-v to go in m/s (backward-compatible alias)."""
+    return _postprocess.estimate_dv_ms(ch_kep, tg_kep)
+
+
+def make_plots(
+    data: Any,
+    columns: list[str],
+    dv_est: Any,
+    out_dir: Path,
+) -> tuple[Path, Path]:
+    """Write legacy ``mc_results.pdf`` and ``mc_est.pdf``."""
+    return _postprocess.make_legacy_plots(data, columns, dv_est, out_dir)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for legacy/wide postprocessing."""
     parser = argparse.ArgumentParser(
         description=(
-            "Postprocess Monte Carlo ICCM CSV results: compute Q-law delta-v "
-            "estimates, print summary statistics, and write mc_results.pdf and "
-            "mc_est.pdf next to the input CSV."
+            "Postprocess Monte Carlo CSV results. Auto-detects legacy "
+            "16/18-column files (legacy filters and mc_results.pdf/mc_est.pdf) "
+            "and wide campaign files (summary tables, taxonomy, and PDFs)."
         )
     )
     parser.add_argument("input", nargs="?", help="Input CSV path.")
@@ -62,7 +71,83 @@ def parse_input_path(argv: Sequence[str] | None = None) -> Path:
         dest="input_option",
         help="Input CSV path (alternative to the positional argument).",
     )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Directory for output tables/figures. Default: next to the input "
+            "CSV."
+        ),
+    )
+    parser.add_argument(
+        "--max-problem-cases",
+        type=int,
+        default=12,
+        help=(
+            "Maximum detailed problem-case PDFs to generate (default: 12; "
+            "0 disables detailed reruns)."
+        ),
+    )
+    parser.add_argument(
+        "--near-tol",
+        type=float,
+        default=1e-3,
+        help="max_steps_near_tol threshold on final_clf (default: 1e-3).",
+    )
+    parser.add_argument(
+        "--clf-growth-factor",
+        type=float,
+        default=1.0,
+        help=(
+            "Flag clf_growth when final_clf > factor * initial_clf "
+            "(default: 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--huge-dv",
+        type=float,
+        default=10000.0,
+        help="Warn huge_dv when total_dv exceeds this m/s value (default: 10000).",
+    )
+    parser.add_argument(
+        "--huge-tof-h",
+        type=float,
+        default=500.0,
+        help="Warn huge_tof when total_tof exceeds this many hours (default: 500).",
+    )
+    parser.add_argument(
+        "--near-singular-i-min-deg",
+        type=float,
+        default=1.0,
+        help="Low-inclination near_singular threshold in degrees (default: 1).",
+    )
+    parser.add_argument(
+        "--near-singular-i-max-deg",
+        type=float,
+        default=179.0,
+        help="High-inclination near_singular threshold in degrees (default: 179).",
+    )
+    parser.add_argument(
+        "--near-singular-e-min",
+        type=float,
+        default=1e-3,
+        help="Low-eccentricity near_singular threshold (default: 1e-3).",
+    )
+    parser.add_argument(
+        "--problem-max-steps",
+        type=int,
+        default=50,
+        help="max_steps for detailed problem-case reruns (default: 50).",
+    )
+    parser.add_argument(
+        "--problem-conv-tol",
+        type=float,
+        default=1e-6,
+        help="conv_tol for detailed problem-case reruns (default: 1e-6).",
+    )
     args = parser.parse_args(argv)
+
     if args.input is not None and args.input_option is not None:
         parser.error(
             "specify the input CSV either positionally or with --input, not both"
@@ -70,221 +155,88 @@ def parse_input_path(argv: Sequence[str] | None = None) -> Path:
     path = args.input_option if args.input_option is not None else args.input
     if path is None:
         parser.error("an input CSV path is required")
-    return Path(path)
+    args.input_path = Path(path)
 
-
-def column_indices(columns: list[str]) -> dict[str, int]:
-    """Map column names to column indices."""
-    return {name: i for i, name in enumerate(columns)}
-
-
-def load_runs(path: Path) -> tuple[list[str], np.ndarray]:
-    """
-    Load a legacy or extended Monte Carlo CSV safely.
-
-    The CSV header is expected to be uncommented (as written by the legacy
-    ``np.savetxt`` call and ``scripts/monte_carlo.py``). Headerless files are
-    also accepted when their column count identifies the layout.
-
-    Parameters
-    ----------
-    path : Path
-        Path to the CSV file.
-
-    Returns
-    -------
-    tuple[list[str], np.ndarray]
-        Column names and numeric data array with shape ``(N, n_columns)``.
-    """
-    with path.open("r", encoding="utf-8") as f:
-        first_line = f.readline().strip()
-    if not first_line:
-        raise ValueError(f"empty CSV file: {path}")
-
-    header_tokens = [tok.strip() for tok in first_line.split(",")]
-    has_header = False
-    try:
-        for tok in header_tokens:
-            float(tok)
-    except ValueError:
-        has_header = True
-
-    if has_header:
-        columns = header_tokens
-        missing = [c for c in REQUIRED_COLUMNS if c not in columns]
-        if missing:
-            raise ValueError(f"CSV header is missing required columns: {missing}")
-        data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
-        return columns, data
-
-    data = np.loadtxt(path, delimiter=",", ndmin=2)
-    if data.shape[1] == len(EXTENDED_COLUMNS):
-        columns = EXTENDED_COLUMNS
-    elif data.shape[1] == len(LEGACY_COLUMNS):
-        columns = LEGACY_COLUMNS
-    else:
-        raise ValueError(
-            f"headerless CSV has {data.shape[1]} columns; expected "
-            f"{len(LEGACY_COLUMNS)} (legacy) or {len(EXTENDED_COLUMNS)} (extended)"
+    if args.max_problem_cases < 0:
+        parser.error("--max-problem-cases must be >= 0")
+    if args.problem_max_steps < 1:
+        parser.error("--problem-max-steps must be >= 1")
+    for name in (
+        "near_tol",
+        "clf_growth_factor",
+        "huge_dv",
+        "huge_tof_h",
+        "near_singular_i_min_deg",
+        "near_singular_i_max_deg",
+        "near_singular_e_min",
+        "problem_conv_tol",
+    ):
+        value = getattr(args, name)
+        if not math.isfinite(value):
+            parser.error(f"--{name.replace('_', '-')} must be finite")
+    if args.near_tol <= 0.0:
+        parser.error("--near-tol must be > 0")
+    if args.clf_growth_factor < 0.0:
+        parser.error("--clf-growth-factor must be >= 0")
+    if args.huge_dv <= 0.0 or args.huge_tof_h <= 0.0:
+        parser.error("--huge-dv and --huge-tof-h must be > 0")
+    if args.problem_conv_tol <= 0.0:
+        parser.error("--problem-conv-tol must be > 0")
+    if not (
+        0.0 <= args.near_singular_i_min_deg < args.near_singular_i_max_deg <= 180.0
+    ):
+        parser.error(
+            "near-singular inclination thresholds must satisfy "
+            "0 <= min < max <= 180"
         )
-    return columns, data
+    if args.near_singular_e_min < 0.0:
+        parser.error("--near-singular-e-min must be >= 0")
+    return args
 
 
-def select_valid_runs(
-    columns: list[str], data: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Filter runs to finite rows with ``total_dv < 4000`` and initial CLF < 1.
-
-    Parameters
-    ----------
-    columns : list[str]
-        Column names corresponding to ``data``.
-    data : np.ndarray
-        Numeric data array with shape ``(N, n_columns)``.
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray]
-        Filtered data array and boolean mask over the original rows.
-    """
-    idx = column_indices(columns)
-    state_indices = [idx[c] for c in REQUIRED_COLUMNS[:12]]
-    dv = data[:, idx["total_dv"]]
-    v0 = data[:, idx["initial_lyapunov_value"]]
-    finite = np.all(np.isfinite(data[:, state_indices]), axis=1)
-    mask = finite & np.isfinite(dv) & np.isfinite(v0) & (dv < 4000) & (v0 < 1)
-    return data[mask], mask
+def parse_input_path(argv: Sequence[str] | None = None) -> Path:
+    """Parse CLI arguments and return the input CSV path."""
+    return parse_args(argv).input_path
 
 
-def estimate_dv_ms(ch_kep: np.ndarray, tg_kep: np.ndarray) -> np.ndarray:
-    """
-    Estimate Q-law delta-v to go for arrays of Keplerian states.
+def main(argv: Sequence[str] | None = None) -> Any:
+    """Load CSV, auto-detect format, and run legacy or wide postprocessing."""
+    args = parse_args(argv)
+    input_path: Path = args.input_path
+    csv_format = _postprocess.detect_csv_format(input_path)
+    if csv_format == "legacy":
+        _postprocess.run_legacy_postprocess(input_path, args.output_dir)
+        return None
 
-    Parameters
-    ----------
-    ch_kep : np.ndarray
-        Chaser Keplerian states ``[a, e, i, raan, argp, nu]``, shape ``(N, 6)``,
-        with ``a`` in metres.
-    tg_kep : np.ndarray
-        Target Keplerian states, shape ``(N, 6)``, with ``a`` in metres.
-
-    Returns
-    -------
-    np.ndarray
-        Estimated delta-v in m/s, shape ``(N,)``.
-    """
-    ch_kep = np.atleast_2d(np.asarray(ch_kep, dtype=float))
-    tg_kep = np.atleast_2d(np.asarray(tg_kep, dtype=float))
-    if ch_kep.shape[0] == 0:
-        return np.empty(0, dtype=float)
-
-    ch_mee = jax.vmap(keplerian_to_mee)(jnp.asarray(ch_kep))
-    tg_mee = jax.vmap(keplerian_to_mee)(jnp.asarray(tg_kep))
-    ch_mee_nd = jax.vmap(nondimensionalize_elements)(ch_mee)
-    tg_mee_nd = jax.vmap(nondimensionalize_elements)(tg_mee)
-    dv_nd = jax.vmap(est_dv_go)(ch_mee_nd, tg_mee_nd)
-    return np.asarray(dv_nd, dtype=float) * (LU / float(TU))
-
-
-def make_plots(
-    data: np.ndarray,
-    columns: list[str],
-    dv_est: np.ndarray,
-    out_dir: Path,
-) -> tuple[Path, Path]:
-    """
-    Write ``mc_results.pdf`` and ``mc_est.pdf`` into ``out_dir``.
-
-    Uses the non-interactive Agg backend and never calls ``plt.show()``.
-    """
-    idx = column_indices(columns)
-    dv = data[:, idx["total_dv"]]
-    v0 = data[:, idx["initial_lyapunov_value"]]
-
-    plt.style.use("ilf.plotstyle")
-
-    results_path = out_dir / "mc_results.pdf"
-    fig, ax = plt.subplots(figsize=(3.5, 2.5))
-    ax.hexbin(v0, dv, gridsize=50, cmap="Blues", bins="log", mincnt=1)
-    ax.set_xlabel("Initial Nondimensional CLF Value")
-    ax.set_ylabel(r"Total $\Delta v$ (m/s)")
-    fig.colorbar(ax.collections[0], ax=ax, label="Counts")
-    fig.savefig(results_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-
-    est_path = out_dir / "mc_est.pdf"
-    fig, ax = plt.subplots(figsize=(3.5, 2.5))
-    ax.hexbin(dv_est, dv, gridsize=50, cmap="Blues", bins="log", mincnt=1)
-    ax.set_xlabel(r"Actual $\Delta v$ (m/s)")
-    ax.set_ylabel(r"Q-law Estimated $\Delta v$ (m/s)")
-    fig.colorbar(ax.collections[0], ax=ax, label="Counts")
-    fig.savefig(est_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-
-    return results_path, est_path
-
-
-def main(argv: Sequence[str] | None = None) -> None:
-    """Load CSV, print summary statistics, and write PDF figures."""
-    input_path = parse_input_path(argv)
-    columns, data = load_runs(input_path)
-    print(f"Read {len(data)} runs from {input_path}")
-
-    valid, _ = select_valid_runs(columns, data)
-    print(
-        f"Filtered to {len(valid)} runs "
-        f"(total_dv < 4000 m/s, initial_lyapunov_value < 1, finite)"
+    output_dir = (
+        input_path.parent if args.output_dir is None else args.output_dir
     )
-    if len(valid) == 0:
-        print("No valid runs to postprocess; skipping statistics and plots")
-        return
-
-    idx = column_indices(columns)
-    dv = valid[:, idx["total_dv"]]
-    ch_cols = [idx[c] for c in REQUIRED_COLUMNS[:6]]
-    tg_cols = [idx[c] for c in REQUIRED_COLUMNS[6:12]]
-    dv_est = estimate_dv_ms(valid[:, ch_cols], valid[:, tg_cols])
-
-    positive = dv > 0
-    ratio = dv_est[positive] / dv[positive]
-    ratio = ratio[np.isfinite(ratio)]
-    print(f"N valid runs: {len(valid)}")
-    if ratio.size > 0:
-        print(f"Mean ratio of estimated to actual delta-v: {np.mean(ratio):.3f}")
-        print(
-            f"Geometric standard deviation (GSD): {np.exp(np.std(np.log(ratio))):.3f}"
-        )
-        print(f"Median ratio of estimated to actual delta-v: {np.median(ratio):.3f}")
-    else:
-        print("Mean ratio of estimated to actual delta-v: n/a")
-    print(f"Mean total_dv: {np.mean(dv):.2f} m/s")
-    print(f"Mean estimated dv: {np.mean(dv_est):.2f} m/s")
-
-    if "converged" in idx:
-        conv_all = data[:, idx["converged"]] > 0.5
-        conv_valid = valid[:, idx["converged"]] > 0.5
-        print(
-            f"Convergence rate (all runs): {np.mean(conv_all):.4f} "
-            f"({int(np.sum(conv_all))}/{len(data)})"
-        )
-        print(
-            f"Convergence rate (filtered runs): {np.mean(conv_valid):.4f} "
-            f"({int(np.sum(conv_valid))}/{len(valid)})"
-        )
-    elif "final_clf" in idx:
-        conv_valid = valid[:, idx["final_clf"]] < 1e-6
-        print(
-            f"Convergence rate (filtered runs, final_clf < 1e-6): "
-            f"{np.mean(conv_valid):.4f} ({int(np.sum(conv_valid))}/{len(valid)})"
-        )
-    else:
-        print("Convergence rate: n/a (legacy CSV has no converged/final_clf column)")
-
-    out_dir = input_path.parent
-    results_path, est_path = make_plots(valid, columns, dv_est, out_dir)
-    print(f"Wrote {results_path}")
-    print(f"Wrote {est_path}")
+    result = _postprocess.process_wide(
+        input_path,
+        output_dir,
+        near_tol=args.near_tol,
+        clf_growth_factor=args.clf_growth_factor,
+        huge_dv=args.huge_dv,
+        huge_tof_h=args.huge_tof_h,
+        near_singular_i_min_deg=args.near_singular_i_min_deg,
+        near_singular_i_max_deg=args.near_singular_i_max_deg,
+        near_singular_e_min=args.near_singular_e_min,
+        max_problem_cases=args.max_problem_cases,
+        problem_max_steps=args.problem_max_steps,
+        problem_conv_tol=args.problem_conv_tol,
+    )
+    print(result.summary_text, end="")
+    print(f"Wrote {result.summary_csv_path}")
+    print(f"Wrote {result.summary_txt_path}")
+    print(
+        f"Wrote {result.problem_cases_path} "
+        f"({result.analysis.n_problem} flagged rows)"
+    )
+    print(
+        f"Wrote {len(result.plot_paths)} aggregate PDFs and "
+        f"{len(result.problem_figure_paths)} problem-case PDFs to {output_dir}"
+    )
+    return result
 
 
 if __name__ == "__main__":
