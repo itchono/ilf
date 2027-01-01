@@ -18,23 +18,213 @@ Gauss variational equations:
 The damping parameter `γ` trades off impulse magnitude against time of flight, and the
 number and timing of impulses are determined automatically by the feedback law.
 
-## Repository structure
+## Architecture
+
+All internal guidance and propagation math is performed in canonical ILF units
+(`LU = 6378.137 km`, `TU = sqrt(LU^3 / MU_EARTH)`, `mu = 1`). Public simulation boundaries
+take and return dimensional SI states (metres, seconds, radians) and SI trajectories/results.
+Keplerian elements are ordered `[a, e, i, raan, argp, nu]`, modified equinoctial elements
+(MEE) `[a, f, g, h, k, L]`, and Cartesian states `[r, v]`.
 
 ```text
 src/ilf/
-  nondim.py          Canonical unit conversions (LU, TU, Earth μ)
-  converters.py      Cartesian / Keplerian / modified equinoctial conversions, frames
-  gve.py             Gauss variational equations (Keplerian and MEE forms)
-  orbit.py           Universal-variable Kepler propagation (Stumpff functions, Lagrange f/g)
-  lambert.py         JAX implementation of Izzo's Lambert solver
-  maneuvers.py       Analytic maneuvers (Hohmann transfer)
-  sequence.py        ImpulseSequence: propagation, sampling, and 3D trajectory plotting
+  nondim.py           Canonical unit conversions (LU, TU, Earth mu)
+  converters.py       Cartesian / Keplerian / MEE conversions and LVLH rotations
+  gve.py              Gauss variational equations (Keplerian and MEE forms)
+  orbit.py            Universal-variable two-body propagation (Stumpff functions, Lagrange f/g)
+  lambert.py          JAX implementation of Izzo's Lambert solver (multi-rev)
+  maneuvers.py        Hohmann transfer and multi-rev Lambert rendezvous planning/merging
+  states.py           Shared canonical state conversions, impulses, and propagation dispatch
+  sequence.py         ImpulseSequence: SI impulse storage, propagation, sampling, LaTeX table
+  trajectory.py       SI public containers: Trajectory, TrajectoryMetrics, DiscreteResult
+  plotting.py         Headless-safe Matplotlib helpers and standard ILF figure sizes
+  plotstyle.mplstyle  Bundled publication plot style
+  j2.py               J2 acceleration/secular rates, adaptive diffrax propagation, J2 sampling
+  rendezvous.py       Two-body rendezvous workflow, RendezvousConfig, terminal J2 evaluator
   guidance/
-    continuous.py    Abstract CLF-based continuous guidance law (gradient, Hessian, effectivity)
-    discrete.py      Impulsive/discrete guidance law (in progress)
-tests/               Propagation, Lambert, and impulse-sequence tests
-scripts/             Example Hohmann transfer trajectory script
+    framework.py      ContinuousGuidance / DiscreteGuidance (effectivity scan, wait, impulse)
+    ccm.py            CCM / ICCM Cartesian CLF definition
+    qlaw.py           QLaw / IQLaw MEE CLF definition and est_dv_go estimator
+    ilgen.py          Ilgen / ImpIlgen MEE CLF definition (no Keplerian Ilgen variant)
+    laws.py           Registered public laws: CCM, ICCM, QLaw, IQLaw, Ilgen, ImpIlgen
+    phasing.py        Naasz target-SMA phasing helpers and wrapped angle helpers
+  sim/
+    discrete_sim.py           propagate_discrete_guidance (fixed target, two-body)
+    discrete_sim_j2.py        propagate_discrete_guidance_j2 (DiscreteResult, J2 on/off)
+    rendezvous_sim.py         propagate_discrete_guidance_rendezvous (moving target, two-body)
+    rendezvous_sim_j2.py      propagate_discrete_guidance_rendezvous_j2 (moving target + J2)
+    continuous_sim.py         propagate_continuous_guidance (diffrax continuous thrust)
+  studies/
+    cases.py          Wide-case generation, validation, CSV/sidecar metadata I/O
+    mc.py             CampaignEngine/run_campaign, wide CSV schema, statuses, resume
+    legacy.py         Legacy 16/18-column constants and draw/row helpers
+    postprocess.py    Legacy and wide postprocessing, summaries, taxonomy, plots
+    gamma_sweep.py    Gamma sweep runner, metadata, summaries, and plots
+  utils/min_scalar.py Bounded scalar minimization used by effectivity timing
+scripts/              Standalone headless argparse CLI scripts (see below)
+tests/                Pytest suite
 ```
+
+### Guidance laws and discrete simulation
+
+Every continuous law has a discrete impulse counterpart sharing the same CLF and parameters:
+
+- `CCM` / `ICCM` — Cartesian angular momentum + eccentricity vector CLF (`k`, `kp`, `wp`, `rp_min`).
+- `QLaw` / `IQLaw` — modified equinoctial proximity quotient (`woe`, `kp`, `wp`, `rp_min`, `deadband`).
+- `Ilgen` / `ImpIlgen` — MEE quadratic CLF (`W`, `kp`, `wp`, `rp_min`); both use the MEE state
+  `[a, f, g, h, k, L]`. There is no Keplerian-form Ilgen implementation.
+
+`DiscreteGuidance` computes the effectivity over the next orbit (time for Cartesian, true
+anomaly/longitude for element states) via bounded scalar minimization to choose the wait
+time, then applies a damped-Newton impulse using the current `gamma`. The
+`augment_target` hook is available for target modification; rendezvous Naasz phasing
+augments the target MEE explicitly in the rendezvous simulators.
+
+`propagate_discrete_guidance(...)` (fixed target, analytic two-body between impulses)
+returns `(ImpulseSequence, clf_values)`, where `clf_values` is aligned as
+`[clf_initial, clf_after_step_0, ...]` with length `len(sequence) + 1`. A non-finite step is
+excluded and stops execution, returning the finite active prefix.
+
+### Public SI contracts
+
+- `ImpulseSequence` (`ilf.sequence`) — dimensional impulse times (s) and inertial delta-v (m/s),
+  propagation/sampling helpers, 3D plotting, and `as_latex_table`.
+- `Trajectory` (`ilf.trajectory`) — SI state history (`cartesian`, `kep`, or `mee`), optional
+  controls, metadata, linear sampling, and element history conversion.
+- `TrajectoryMetrics` (`ilf.trajectory`) — standard scalar metrics: total ToF/delta-v, impulse
+  count, initial/final CLF, convergence, final states, and normalized MEE element errors.
+- `DiscreteResult` (`ilf.trajectory`) — general discrete-simulator container holding the
+  `ImpulseSequence`, Cartesian SI chaser/target `Trajectory` objects, CLF history, `extras`
+  (branch-specific SI/radian diagnostics), and `metadata`.
+
+The containers copy inputs and metadata arrays at the boundary (JAX arrays are converted to
+NumPy) so returned results do not alias caller state.
+
+### Plotting and headless behavior
+
+`ilf.plotting` provides `FIG_SMALL = (3.5, 2.5)`, `FIG_LARGE = (7.0, 5.0)`, a bundled
+`plotstyle.mplstyle`, and shared helpers `apply_style`, `finish_figure`, `plot_elements`,
+`plot_clf`, `plot_impulse_stem`, `plot_trajectory_3d`, and `plot_control_history`.
+Element-grid figures use the standard 2×3 layout (`plot_elements`, `FIG_LARGE`); there are
+no 3×3 grids. Helpers accept SI inputs, save PDFs at 300 dpi with `bbox_inches="tight"`, and
+close figures by default. `show=True` is an explicit opt-in and is the only place
+`plt.show()` is called; all scripts select the non-interactive Agg backend and never block
+on display. The legacy `ImpulseSequence.plot_trajectory(t)` call without `save_path` still
+warns and shows interactively to preserve backward compatibility; scripts always pass
+`save_path` and `show=False`.
+
+### J2 dynamics and propagation
+
+`ilf.j2` implements Earth J2 in canonical and SI-aware form:
+
+- `j2_accel_cart`, `mee_j2_lvlh`, and `kep_secular_j2` for perturbation acceleration and
+  first-order secular RAAN/argument-of-periapsis rates (adapted from the author's
+  `hindsight` J2 module).
+- `propagate_j2(dt, state_cart, *, j2, mu, r_body, rtol, atol, max_steps, solver)` —
+  adaptive diffrax integration of two-body + J2 in canonical Cartesian coordinates. It
+  returns a `J2PropagationResult` with explicit status handling (`ok`, `dt_zero`,
+  `max_steps`, `solver_failed`, `nonfinite`, `invalid_dt`). On failure the returned state is
+  the unchanged input state with `success=False` and the status reported; no unreported NaN
+  state is returned.
+- `sample_j2_trajectory(cart0_si, times, *, impulse_times, impulse_vals, ...)` — sequential
+  adaptive J2 propagation in SI units for dense sampling, never two-body interpolation of
+  the impulse sequence.
+- `predict_target_state_secular_j2` — first-order doubly-averaged secular-J2 target
+  predictor (osculating elements treated as mean; optional J2 mean-motion term disabled by
+  default).
+
+`propagate_discrete_guidance_j2(...)` returns a `DiscreteResult` with dense Cartesian SI
+trajectories. The target is held fixed by default (static-target orbit transfer); pass
+`propagate_target=True` to propagate it passively under two-body + J2. Propagation failures
+stop active continuation without applying the failed impulse, report
+`propagation_status`, and set `converged=False`. There are no separation or target-drift
+diagnostics for the fixed-target orbit-transfer case.
+
+`propagate_continuous_guidance(...)` (`ilf.sim.continuous_sim`) integrates MEE dynamics
+`x_dot = A(x) @ (u_thrust + u_j2) + b(x)` with diffrax and returns a `ContinuousResult`
+(statuses `converged`, `max_time`, `max_steps`, `nonfinite`, `solver_failed`, integrated
+delta-v, thrust duration, solver stats). `scripts/continuous_comparison.py` compares each
+continuous law with its discrete counterpart (with optional `--j2`) and writes
+`comparison_metrics.csv` plus headless PDFs.
+
+### J2 rendezvous
+
+`propagate_discrete_guidance_rendezvous_j2(...)` propagates both chaser and moving target
+under J2 using adaptive diffrax propagation. Wait selection and pre-impulse CLF use the
+step-start target (Naasz-augmented when `phasing_k > 0`); the impulse and post-impulse CLF
+use the impulse-epoch target. `phase_tol=None` (default) is the IQLaw orbit-matching stage:
+stopping is CLF-only and the phase gate is disabled. Direct phase-aware operation requires
+a finite positive `phase_tol`: stopping then requires both `clf <= conv_tol` and
+`|wrap(L_chaser - L_target)| <= phase_tol`. Results report CLF/phase convergence flags,
+termination reason, final separation/phase/relative-velocity error, and an honest
+`physical_converged` diagnostic.
+
+`rendezvous_sim_j2.py` is exercised by `scripts/j2_rendezvous.py` on the `paper`,
+`strong50`, and `high70` cases in `traditional`, `hybrid`, and `direct` modes. Traditional
+and hybrid run the J2 IQLaw stage once and reuse it for two terminal Lambert strategies:
+a two-body-target baseline and a secular-J2 aim-ahead plan. Aim-ahead is a first-order
+approximation, not a guaranteed improvement: it improves target prediction for
+`strong50`/`high70` but worsens it for `paper` in the verified matrix. `direct` mode runs
+phase-aware J2 IQLaw with no Lambert terminal. `scripts/iqlaw_rendezvous.py` provides the
+two-body equivalent workflow (`RendezvousConfig`, `run_rendezvous`) for hybrid,
+traditional, and direct modes. `RendezvousConfig` is Earth-only (`mu` must equal
+`MU_EARTH`).
+
+`evaluate_j2_terminal_rendezvous` evaluates a terminal Lambert leg with actual J2
+propagation and reports separation, velocity error, phase difference, target prediction
+error, chaser J2 deviation, and Lambert residuals; it requires `mu = 1.0` (ILF canonical
+Earth scaling) for both `units="canonical"` and `units="si"`.
+
+### Monte Carlo studies
+
+Case generation (`scripts/generate_cases.py`, `ilf.studies.cases`) draws wide-baseline
+low-Earth-orbit cases with a fixed draw order and seed (`--seed` default `20261231`). The CSV
+has 13 columns: `case_id, ch_a, ch_e, ch_i, ch_raan, ch_argp, ch_nu, tg_a, tg_e, tg_i,
+tg_raan, tg_argp, tg_nu` (metres and radians), with `a`, `e`, `i`, angles, and spawn-offset
+bounds validated against `rp_min = 6878e3 m`. A sibling `<stem>.meta.json` sidecar records
+seed, count, ranges, bounds, draw order, and columns. Generated cases/results live under
+gitignored `results/`.
+
+`scripts/monte_carlo.py` (`ilf.studies.mc`) runs ICCM, IQLaw, or ImpIlgen on a wide cases
+CSV. The wide CSV schema is the legacy 16 columns (`ch_*`, `tg_*`, `total_dv` in m/s,
+`total_tof` in s, `num_steps`, `initial_lyapunov_value`) plus
+`converged, final_clf, case_id, law, gamma, status, failure_reason, max_impulse_dv,
+final_rp` (`final_rp` in metres). `status` is one of `converged`, `max_steps`, `nonfinite`,
+or `exception`; failure rows write NaN metrics and a reason without aborting the campaign.
+`--resume` skips completed `(case_id, law, gamma)` keys and appends missing rows. Default
+per-law gammas and `max_steps`:
+
+| law | state type | default gamma | main MC `max_steps` |
+|---|---|---:|---:|
+| `iccm` | cartesian | 200 | 50 |
+| `iqlaw` | mee | 100 | 50 |
+| `impilgen` | mee | 50 | 50 |
+
+`scripts/monte_carlo_postprocess.py` auto-detects the legacy 16/18-column format (preserving
+finite/`total_dv < 4000 m/s`/`initial_lyapunov_value < 1` filters and `mc_results.pdf` /
+`mc_est.pdf` outputs) versus the wide schema. Wide mode applies no legacy filters and
+writes `summary.csv` (per-law status counts, unique problem-category counts, conditional
+converged delta-v/ToF/step statistics), `summary.txt`, `problem_cases.csv` (all flagged rows
+with categories), aggregate diagnostic PDFs, and bounded representative problem-case PDFs.
+Taxonomy categories are `max_steps_near_tol`, `max_steps_stalled`, `nonfinite`, `exception`,
+`clf_growth`, `huge_dv`, `huge_tof`, `near_singular`, and `final_rp_below_rp_min`
+(thresholds configurable on the CLI). `summary.csv` column names are unique: status counts
+cover `n_nonfinite`/`n_exception` once and category columns cover the remaining flags.
+
+`scripts/gamma_sweep.py` (`ilf.studies.gamma_sweep`) runs a shared geometric gamma grid
+(default 15 points, `np.geomspace(5, 2000, 15)`) across laws on the first `--n-cases`
+(default 500) rows of the cases CSV. **The gamma sweep defaults to `max_steps=200` while
+the main wide Monte Carlo runners default to `50`**; `metadata.json`, `summary.txt`, and
+the summary columns record this difference, so failure counts are not directly comparable
+between the two campaigns. Per-law checkpoints `gamma_<law>.csv` use the wide schema, with
+`--resume` keyed by `(case_id, law, gamma)`. On resume, existing metadata is merged
+(laws/gammas/case ids preserved) and each run is appended to `runs`; a non-resume rerun
+starts fresh metadata and truncates the per-law log. `summary.csv` has one row per
+`(law, gamma)` and `metadata.json` derives `gamma_grid` min/max/count/spacing from the
+supplied gammas. `--postprocess-only` regenerates summaries/plots from existing checkpoint
+CSVs; explicitly supplied `--max-steps`/`--conv-tol` override metadata values, otherwise
+metadata values are used. Plots are per-law `eta_tof`, `eta_dv`, `eta_ratios`,
+`dv_tof_scatter`, `success`, and a combined `eta` PDF.
 
 ## Setup
 
@@ -48,6 +238,7 @@ pip install -e .
 ```
 
 uv:
+
 ```bash
 uv venv venv
 source venv/bin/activate  # Linux/macOS
@@ -55,3 +246,86 @@ venv\Scripts\activate     # Windows
 uv pip install -e .
 ```
 
+Core pinned numerical stack (`pyproject.toml`): `jax==0.12.2`, `diffrax==0.7.2`,
+`equinox==0.13.8`, `optimistix==0.1.0`, `lineax==0.1.1`, `jaxtyping==0.3.11`,
+`wadler-lindig==0.1.8`, `typing-extensions==4.16.0`, plus `matplotlib` and `tqdm`.
+`ilf/__init__.py` enables JAX x64 and configures logging.
+
+## Command-line scripts
+
+All scripts are standalone `argparse` CLIs with deterministic inputs and headless PDF
+outputs. Examples (use `MPLBACKEND=Agg` or rely on each script setting Agg):
+
+```bash
+# Basic two-body demos (paper test case)
+python scripts/impilgen.py --output-dir /tmp/ilf_demo
+python scripts/iqlaw.py --output-dir /tmp/ilf_demo
+python scripts/iccm.py --output-dir /tmp/ilf_demo
+python scripts/hohmann_transfer.py --output-dir /tmp/ilf_demo
+
+# Two-body rendezvous (paper test case; modes hybrid, traditional, direct)
+python scripts/iqlaw_rendezvous.py --mode hybrid --n-rev 3 --phasing-k 0.005 --output-dir /tmp/ilf_rv
+
+# J2 discrete orbit transfer (fixed target default; --moving-target opts in)
+python scripts/j2_discrete_sim.py --law iqlaw --output /tmp/ilf_j2/j2.pdf
+python scripts/j2_discrete_sim.py --law iqlaw --moving-target --output /tmp/ilf_j2/j2_moving.pdf
+
+# J2 rendezvous matrix (paper, strong50, high70; traditional, hybrid, direct)
+python scripts/j2_rendezvous.py --output-dir /tmp/ilf_j2rv
+python scripts/j2_rendezvous.py --quick --output-dir /tmp/ilf_j2rv_quick
+
+# Continuous vs impulsive comparison
+python scripts/continuous_comparison.py --quick --output-dir /tmp/ilf_cmp
+python scripts/continuous_comparison.py --quick --j2 --output-dir /tmp/ilf_cmp_j2
+
+# Wide case generation and Monte Carlo campaigns
+python scripts/generate_cases.py --n 10000 --seed 20261231 --output results/cases_wide_10000.csv
+python scripts/monte_carlo.py --law iccm --cases results/cases_wide_10000.csv \
+  --max-steps 50 --conv-tol 1e-6 --resume --output results/mc_wide/iccm_gamma200.csv
+python scripts/monte_carlo.py --law iqlaw --limit 3 --cases results/cases_wide_10000.csv \
+  --output /tmp/ilf_mc/iqlaw.csv
+python scripts/monte_carlo_postprocess.py results/mc_wide/all_laws.csv \
+  --output-dir results/mc_wide/post
+
+# Gamma sweep and postprocess-only regeneration
+python scripts/gamma_sweep.py --cases results/cases_wide_10000.csv --n-cases 500 \
+  --max-steps 200 --conv-tol 1e-6 --output-dir results/mc_gamma --resume
+python scripts/gamma_sweep.py --postprocess-only --law iccm \
+  --output-dir results/mc_gamma
+```
+
+Script outputs:
+
+- `impilgen.py`, `iqlaw.py`, `iccm.py`, `hohmann_transfer.py`: concise stdout metrics, a
+  LaTeX impulse table, and a 3D trajectory PDF in `--output-dir` (no blocking display).
+- `iqlaw_rendezvous.py`: `rendezvous_<mode>_table.tex` and trajectory/elements/phase/impulses
+  PDFs in `--output-dir`.
+- `j2_discrete_sim.py`: 4-page `j2_results.pdf` (2×3 MEE elements, CLF, impulses, 3D
+  trajectory) plus per-case and J2-on/off comparison metrics; default fixed target,
+  `--moving-target` opt-in.
+- `j2_rendezvous.py`: `j2_rendezvous_metrics.csv` (columns include `terminal_separation_km`,
+  `final_phase_rad`, `final_velocity_error_ms`, `target_prediction_error_km`,
+  `chaser_j2_deviation_km`, Lambert residuals, direct convergence flags, `status`, `error`),
+  LaTeX `tblr` `j2_rendezvous_summary.tex`, and five PDFs per case/mode
+  (`trajectory`, `elements` 2×3, `phase`, `impulses`, `comparison`).
+- `continuous_comparison.py`: `comparison_metrics.csv` and per-pair trajectory, 2×3
+  elements, CLF, control, and impulse PDFs.
+- `generate_cases.py`: cases CSV plus sibling `.meta.json`; `monte_carlo.py`: wide CSV
+  schema above; `monte_carlo_postprocess.py`: legacy `mc_results.pdf`/`mc_est.pdf` or wide
+  `summary.csv`/`summary.txt`/`problem_cases.csv` plus aggregate and problem-case PDFs;
+  `gamma_sweep.py`: `gamma_<law>.csv`/`.log`, `metadata.json`, `summary.csv`/`.txt`, and
+  per-law PDFs.
+
+## Development
+
+```bash
+source venv/bin/activate
+pytest -q
+ruff check src tests scripts
+```
+
+Known pre-existing test note: `tests/test_min_scalar.py` mixed int/float bound dtype test
+may fail on some JAX/Python combinations (JAX 0.12 mixed int/float bounds while_loop dtype
+error) and is not treated as a regression. Session scaffolding (`AGENTS.md`,
+`SESSION_PLAN.*`, `SESSION_PROGRESS.md`, `COMPANION_WRITEUP.*`) and generated `results/` /
+`outputs/` artifacts are not part of the library API.

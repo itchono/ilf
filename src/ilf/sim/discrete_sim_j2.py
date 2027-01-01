@@ -106,8 +106,10 @@ def propagate_discrete_guidance_j2(
     then propagated over that wait with adaptive diffrax integration, and the
     impulse is computed against the target state at the impulse epoch.
 
-    The loop stops when the CLF at the start of a step is at most ``conv_tol``
-    or after ``max_steps`` impulses, mirroring ``pdg_jit``.
+    The loop stops when the CLF at the start of a step is at most ``conv_tol``,
+    after ``max_steps`` impulses, or earlier if adaptive propagation fails
+    (see Notes): a failed propagation is never followed by an impulse for that
+    step and cannot yield ``converged=True``.
 
     Parameters
     ----------

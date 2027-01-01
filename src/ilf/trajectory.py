@@ -33,9 +33,11 @@ _MEE_KEYS = ("a", "f", "g", "h", "k", "L")
 
 
 def _public_value(value: Any) -> Any:
-    """Recursively convert JAX arrays in public metadata to NumPy arrays."""
+    """Recursively copy arrays and convert JAX arrays to NumPy arrays."""
     if isinstance(value, jax.Array):
-        return np.asarray(value)
+        return np.array(np.asarray(value), copy=True)
+    if isinstance(value, np.ndarray):
+        return np.array(value, copy=True)
     if isinstance(value, Mapping):
         return {key: _public_value(item) for key, item in value.items()}
     if isinstance(value, list):

@@ -216,11 +216,11 @@ def test_evaluate_terminal_rows_and_failure_handling(script_module, monkeypatch)
         assert row["lambert_is_low_path"] is True
         assert row["lambert_position_residual"] < 1e-6
         assert row["lambert_velocity_residual"] < 1e-6
-        assert row["final_separation_km"] < 1.0
+        assert row["terminal_separation_km"] < 1.0
         assert row["final_velocity_error_ms"] < 1.0
         assert row["direct_clf_converged"] is None
-    assert aim["final_separation_km"] == pytest.approx(
-        baseline["final_separation_km"], rel=1e-4
+    assert aim["terminal_separation_km"] == pytest.approx(
+        baseline["terminal_separation_km"], rel=1e-4
     )
 
     # Lambert failure is recorded per row and never aborts the matrix.
@@ -239,7 +239,7 @@ def test_evaluate_terminal_rows_and_failure_handling(script_module, monkeypatch)
         assert row["status"] == "lambert_failed"
         assert "no valid Lambert candidate" in row["error"]
         assert row["total_dv_ms"] is None
-        assert row["final_separation_km"] is None
+        assert row["terminal_separation_km"] is None
 
     # Evaluation failure row (including propagation status) is also explicit.
     monkeypatch.undo()
@@ -260,7 +260,7 @@ def test_evaluate_terminal_rows_and_failure_handling(script_module, monkeypatch)
     )
     assert eval_failed["status"] == "terminal_eval_failed"
     assert "max_steps" in eval_failed["error"]
-    assert eval_failed["final_separation_km"] is None
+    assert eval_failed["terminal_separation_km"] is None
 
 
 def test_stage_reused_once_for_baseline_and_aim(script_module, monkeypatch):
@@ -312,7 +312,7 @@ def test_csv_and_latex_table_outputs(script_module, tmp_path):
             "total_tof_s": 34000.0,
             "total_tof_h": 34000.0 / 3600.0,
             "total_impulses": 6,
-            "final_separation_km": 12.5,
+            "terminal_separation_km": 12.5,
             "final_phase_rad": -0.01,
             "final_phase_deg": -0.5729578,
             "final_velocity_error_ms": 13.0,
@@ -344,7 +344,7 @@ def test_csv_and_latex_table_outputs(script_module, tmp_path):
             "total_tof_s": 75000.0,
             "total_tof_h": 20.83,
             "total_impulses": 26,
-            "final_separation_km": 55.9,
+            "terminal_separation_km": 55.9,
             "final_phase_rad": 0.008,
             "final_phase_deg": 0.46,
             "final_velocity_error_ms": 60.0,
@@ -368,14 +368,14 @@ def test_csv_and_latex_table_outputs(script_module, tmp_path):
     assert parsed[1]["direct_clf_converged"] == "true"
     assert parsed[1]["direct_physical_converged"] == "false"
     assert parsed[0]["lambert_is_low_path"] == "false"
-    assert float(parsed[0]["final_separation_km"]) == pytest.approx(12.5)
+    assert float(parsed[0]["terminal_separation_km"]) == pytest.approx(12.5)
 
     table = module.format_latex_table(rows)
     assert r"\begin{tblr}" in table
     assert r"\end{tblr}" in table
     assert "paper" in table and "hybrid" in table and "baseline" in table
     assert "direct" in table and "none" in table
-    assert "Final sep. (km)" in table
+    assert "Terminal sep. (km)" in table
     assert "Direct phase conv." in table
     assert "slide" not in table.lower()
 
@@ -386,7 +386,7 @@ def test_csv_and_latex_table_outputs(script_module, tmp_path):
     aim_row = {
         **rows[0],
         "strategy": "aim",
-        "final_separation_km": 15.0,
+        "terminal_separation_km": 15.0,
         "total_dv_ms": 2610.0,
         "target_prediction_error_km": 5.0,
     }

@@ -1,3 +1,12 @@
+"""Fixed-target two-body discrete guidance simulator.
+
+Propagates a guidance law with analytic two-body Lagrange motion between
+impulses against a static target. :func:`propagate_discrete_guidance` returns
+``(ImpulseSequence, clf_values)``; alternate simulators with J2 propagation
+and/or a moving target return :class:`ilf.trajectory.DiscreteResult` (see
+:mod:`ilf.sim.discrete_sim_j2` and :mod:`ilf.sim.rendezvous_sim`).
+"""
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -182,14 +191,3 @@ def pdg_jit(
         clf_values,
         active,
     )
-
-
-def generate_effectivity_plot(
-    guidance: DiscreteGuidance,
-    state: jax.Array,
-    target: jax.Array,
-):
-    state_type = guidance.state_type
-    curr_state_nd = nondimensionalize_state(state, state_type)
-    target_state_nd = nondimensionalize_state(target, state_type)
-    guidance.plot_effectivity_scan(curr_state_nd, target_state_nd)

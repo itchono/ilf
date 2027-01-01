@@ -99,7 +99,7 @@ CSV_COLUMNS = [
     "total_tof_s",
     "total_tof_h",
     "total_impulses",
-    "final_separation_km",
+    "terminal_separation_km",
     "final_phase_rad",
     "final_phase_deg",
     "final_velocity_error_ms",
@@ -134,7 +134,7 @@ _TABLE_HEADERS = {
     "total_tof_s": "Total ToF (s)",
     "total_tof_h": "Total ToF (h)",
     "total_impulses": "Total imp.",
-    "final_separation_km": "Final sep. (km)",
+    "terminal_separation_km": "Terminal sep. (km)",
     "final_phase_rad": "Phase (rad)",
     "final_phase_deg": "Phase (deg)",
     "final_velocity_error_ms": "Vel. error (m/s)",
@@ -650,7 +650,7 @@ def evaluate_terminal_strategy(
 
     final_phase = float(evaluation.final_phase_diff)
     row.update(
-        final_separation_km=float(evaluation.final_separation)
+        terminal_separation_km=float(evaluation.final_separation)
         * float(LU)
         / 1e3,
         final_phase_rad=final_phase,
@@ -687,7 +687,7 @@ def build_direct_row(
     extras = result.extras
     final_phase = float(extras["final_phase_diff_rad"])
     row.update(
-        final_separation_km=float(extras["final_separation_m"]) / 1e3,
+        terminal_separation_km=float(extras["final_separation_m"]) / 1e3,
         final_phase_rad=final_phase,
         final_phase_deg=float(np.degrees(final_phase)),
         final_velocity_error_ms=float(extras["final_velocity_error_ms"]),
@@ -858,7 +858,7 @@ def format_summary(rows: list[dict[str, Any]]) -> str:
                 f"dv={_fmt(row.get('total_dv_ms'), '.1f')} m/s "
                 f"tof={_fmt(row.get('total_tof_h'), '.2f')} h "
                 f"CLF={_fmt(row.get('stage_final_clf'), '.3e')} "
-                f"sep={_fmt(row.get('final_separation_km'), '.2f')} km "
+                f"sep={_fmt(row.get('terminal_separation_km'), '.2f')} km "
                 f"phase={_fmt(row.get('final_phase_rad'), '.5f')} rad "
                 f"vel={_fmt(row.get('final_velocity_error_ms'), '.2f')} m/s "
                 f"CLFconv={_fmt(row.get('direct_clf_converged'))} "
@@ -884,7 +884,7 @@ def format_summary(rows: list[dict[str, Any]]) -> str:
             f"total={_fmt(row.get('total_dv_ms'), '.1f')} m/s "
             f"{_fmt(row.get('total_tof_h'), '.2f')} h "
             f"{row.get('total_impulses')} imp | "
-            f"sep={_fmt(row.get('final_separation_km'), '.2f')} km "
+            f"sep={_fmt(row.get('terminal_separation_km'), '.2f')} km "
             f"phase={_fmt(row.get('final_phase_rad'), '.5f')} rad "
             f"vel={_fmt(row.get('final_velocity_error_ms'), '.2f')} m/s | "
             f"pred_err={_fmt(row.get('target_prediction_error_km'), '.2f')} km "
@@ -917,9 +917,9 @@ def format_summary(rows: list[dict[str, Any]]) -> str:
                 continue
             delta_lines.append(
                 f"[{case_name}/{mode}] aim-baseline: "
-                f"miss {_fmt(aim.get('final_separation_km'), '.2f')} - "
-                f"{_fmt(baseline.get('final_separation_km'), '.2f')} = "
-                f"{_fmt(float(aim['final_separation_km']) - float(baseline['final_separation_km']), '+.2f')} km, "
+                f"miss {_fmt(aim.get('terminal_separation_km'), '.2f')} - "
+                f"{_fmt(baseline.get('terminal_separation_km'), '.2f')} = "
+                f"{_fmt(float(aim['terminal_separation_km']) - float(baseline['terminal_separation_km']), '+.2f')} km, "
                 f"total_dv {_fmt(float(aim['total_dv_ms']) - float(baseline['total_dv_ms']), '+.2f')} m/s, "
                 f"pred_err {_fmt(float(aim['target_prediction_error_km']) - float(baseline['target_prediction_error_km']), '+.2f')} km"
             )
@@ -1106,10 +1106,10 @@ def save_summary_plot(
 ) -> Path | None:
     """Save a small bar chart comparing final miss across row strategies."""
     finite_rows = [
-        (str(row.get("strategy")), float(row["final_separation_km"]))
+        (str(row.get("strategy")), float(row["terminal_separation_km"]))
         for row in rows
-        if row.get("final_separation_km") is not None
-        and np.isfinite(float(row["final_separation_km"]))
+        if row.get("terminal_separation_km") is not None
+        and np.isfinite(float(row["terminal_separation_km"]))
     ]
     if not finite_rows:
         return None
@@ -1127,7 +1127,7 @@ def save_summary_plot(
     ax.bar(positions, values, color=colors, width=0.6)
     ax.set_xticks(positions)
     ax.set_xticklabels(labels)
-    ax.set_ylabel("Final separation (km)")
+    ax.set_ylabel("Terminal separation (km)")
     ax.set_xlabel("Terminal strategy")
     ax.set_title(f"{case_name} | {mode} | J2 final miss")
     ax.set_ylim(bottom=0.0)

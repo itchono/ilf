@@ -1,3 +1,12 @@
+"""SI impulse-sequence container and two-body propagation/sampling helpers.
+
+``ImpulseSequence`` stores impulse times in seconds and inertial delta-v
+vectors in metres per second. ``to_trajectory`` and ``sample_trajectory``
+propagate the sequence analytically with Lagrange coefficients; J2-aware
+simulators sample dense trajectories with :func:`ilf.j2.sample_j2_trajectory`
+instead.
+"""
+
 from dataclasses import dataclass
 
 import jax

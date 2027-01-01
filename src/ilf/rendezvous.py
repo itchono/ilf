@@ -48,8 +48,11 @@ from .nondim import (
     nondimensionalize_cartesian,
 )
 from .orbit import propagate_lagrange_cart, propagate_lagrange_dim
-from .sequence import ImpulseSequence
-from .sim.rendezvous_sim import propagate_discrete_guidance_rendezvous
+from .sim.rendezvous_sim import (
+    _target_trajectory,
+    _trajectory_times,
+    propagate_discrete_guidance_rendezvous,
+)
 from .states import (
     STATE_TYPES,
     from_cartesian,
@@ -57,7 +60,7 @@ from .states import (
     to_cartesian,
     to_mee,
 )
-from .trajectory import DiscreteResult, Trajectory
+from .trajectory import DiscreteResult
 
 KEP0_CHASER = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
 KEP0_TARGET = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
@@ -113,7 +116,9 @@ class RendezvousConfig:
     trajectory_samples : int
         Number of chaser and target trajectory samples.
     mu : float
-        Gravitational parameter in m^3/s^2 (default is Earth).
+        Gravitational parameter in m^3/s^2. Earth-only: must equal
+        :data:`ilf.nondim.MU_EARTH` (the IQLaw simulator and Lambert
+        workflow use ILF Earth canonical scaling internally).
     """
 
     phasing_during_iqlaw: bool = True
@@ -156,6 +161,15 @@ class RendezvousConfig:
             raise ValueError("Initial states must be 6-vectors.")
         if len(self.woe) != 5 or len(self.deadband) != 5:
             raise ValueError("woe and deadband must be 5-vectors.")
+        if not np.isfinite(float(self.mu)) or not np.isclose(
+            float(self.mu),
+            float(MU_EARTH),
+            rtol=1e-12,
+            atol=0.0,
+        ):
+            raise ValueError(
+                "RendezvousConfig.mu is Earth-only and must equal MU_EARTH."
+            )
 
     @property
     def mode(self) -> str:
@@ -525,29 +539,6 @@ def plan_terminal_stage(
         revs_candidates=revs_list,
         is_low_paths=is_low_paths,
     )
-
-
-def _trajectory_times(total_tof: float, trajectory_samples: int) -> np.ndarray:
-    """Return sample epochs covering ``[0, total_tof]``."""
-    if total_tof > 0.0:
-        if trajectory_samples < 2:
-            raise ValueError("trajectory_samples must be >= 2 for positive ToF.")
-        return np.linspace(0.0, total_tof, int(trajectory_samples))
-    return np.array([0.0], dtype=float)
-
-
-def _target_trajectory(
-    target_cart: np.ndarray, times: np.ndarray, mu: float
-) -> Trajectory:
-    """Propagate an initial Cartesian target state over ``times``."""
-    target_sequence = ImpulseSequence(
-        r0=jnp.asarray(target_cart[:3]),
-        v0=jnp.asarray(target_cart[3:]),
-        impulse_times=jnp.zeros((0,)),
-        impulse_vals=jnp.zeros((0, 3)),
-        mu=float(mu),
-    )
-    return target_sequence.to_trajectory(times=times)
 
 
 def assemble_stage(
@@ -921,7 +912,9 @@ def evaluate_j2_terminal_rendezvous(
         ``R_EARTH / LU``.
     mu : float, optional
         Canonical gravitational parameter passed to :func:`propagate_j2`.
-        Must be 1.0 when ``units="si"`` (ILF Earth scaling). Default is 1.0.
+        Must be 1.0 for both unit conventions because the two-body reference
+        propagator and ILF canonical scaling assume Earth ``mu = 1``. Default
+        is 1.0.
     rtol, atol : float, optional
         Adaptive tolerances for the terminal J2 propagation. Default is
         1e-10 (intentionally tighter than the simulator default).
@@ -946,7 +939,7 @@ def evaluate_j2_terminal_rendezvous(
     ------
     ValueError
         If inputs have invalid shapes/values, parameters are invalid, or
-        ``units="si"`` is combined with ``mu != 1.0``.
+        ``mu != 1.0`` (both canonical and SI conventions).
     """
     if units not in ("canonical", "si"):
         raise ValueError("units must be 'canonical' or 'si'.")
@@ -958,9 +951,10 @@ def evaluate_j2_terminal_rendezvous(
         raise ValueError("max_steps must be >= 1")
     if mu <= 0.0:
         raise ValueError("mu must be > 0")
-    if units == "si" and abs(float(mu) - 1.0) > 1e-12:
+    if abs(float(mu) - 1.0) > 1e-12:
         raise ValueError(
-            "units='si' uses ILF Earth canonical scaling and requires mu=1.0."
+            "evaluate_j2_terminal_rendezvous uses ILF Earth canonical scaling "
+            "and requires mu=1.0 (for both canonical and SI units)."
         )
 
     chaser_arr = np.asarray(chaser_state, dtype=float)

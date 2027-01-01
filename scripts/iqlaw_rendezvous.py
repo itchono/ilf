@@ -25,6 +25,8 @@ import numpy as np
 from matplotlib import pyplot as plt
 
 from ilf.guidance.phasing import wrap_to_pi
+from ilf.nondim import MU_EARTH
+from ilf.orbit import propagate_lagrange_dim
 from ilf.plotting import (
     FIG_LARGE,
     apply_style,
@@ -175,7 +177,20 @@ def _plot_phase(
         ch_imp_mee = Trajectory(
             times=t_imp, states=ch_imp_cart, state_type="cartesian"
         ).to_mee().states
-        tg_imp_traj = target.sample(t_imp)
+        # Propagate the target exactly to impulse epochs instead of linearly
+        # interpolating the dense trajectory samples.
+        target0 = np.asarray(tg_cart.states[0], dtype=float)
+        tg_imp_states = np.empty((t_imp.size, 6), dtype=float)
+        for idx, t_eval in enumerate(t_imp):
+            r_tg, v_tg = propagate_lagrange_dim(
+                float(t_eval), target0[:3], target0[3:], MU_EARTH
+            )
+            tg_imp_states[idx] = np.concatenate(
+                [np.asarray(r_tg, dtype=float), np.asarray(v_tg, dtype=float)]
+            )
+        tg_imp_traj = Trajectory(
+            times=t_imp, states=tg_imp_states, state_type="cartesian"
+        )
         tg_imp_mee = tg_imp_traj.to_mee().states
         imp_phase_deg = np.degrees(
             np.asarray(

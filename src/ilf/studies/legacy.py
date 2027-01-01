@@ -1,19 +1,14 @@
 """Legacy (pre-wide) Monte Carlo sampling and row helpers.
 
 The old campaign sampled narrow random states and wrote a 16- or 18-column
-CSV. Those helpers are retained for backward-compatible postprocessing and
-sampling tests; the reinterpreted campaign uses
+CSV. The draw/row helpers are retained for backward-compatible postprocessing
+and sampling tests; the reinterpreted campaign uses
 :mod:`ilf.studies.cases` and :mod:`ilf.studies.mc` instead.
 """
 
 from __future__ import annotations
 
 import numpy as np
-
-from ilf.converters import keplerian_to_cartesian
-from ilf.guidance import ICCM
-from ilf.nondim import MU_EARTH
-from ilf.sim import propagate_discrete_guidance
 
 LEGACY_SEED_DEFAULT = 185217
 
@@ -78,64 +73,6 @@ def generate_random_states(
     chaser_state = np.array([a_ch, e_ch, i_ch, raan_ch, argp_ch, nu_ch])
     target_state = np.array([a_tg, e_tg, i_tg, raan_tg, argp_tg, nu_tg])
     return chaser_state, target_state
-
-
-def run_sequence(
-    guidance: ICCM,
-    kep_ch: np.ndarray,
-    kep_tg: np.ndarray,
-    conv_tol: float = 1e-6,
-    max_steps: int = 50,
-) -> tuple[float, float, int, float, bool, float]:
-    """
-    Run one ICCM transfer from Keplerian chaser and target states.
-
-    Parameters
-    ----------
-    guidance : ICCM
-        Nondimensionalized ICCM guidance law (constructed once and reused).
-    kep_ch : np.ndarray
-        Chaser initial Keplerian elements ``[a, e, i, raan, argp, nu]``.
-    kep_tg : np.ndarray
-        Target initial Keplerian elements ``[a, e, i, raan, argp, nu]``.
-    conv_tol : float
-        CLF convergence tolerance.
-    max_steps : int
-        Maximum number of impulses.
-
-    Returns
-    -------
-    tuple[float, float, int, float, bool, float]
-        ``(total_dv, total_tof, num_steps, initial_lyapunov_value, converged,
-        final_clf)`` with dimensional dv in m/s and tof in s.
-    """
-    cart_ch = keplerian_to_cartesian(kep_ch, MU_EARTH)
-    cart_tg = keplerian_to_cartesian(kep_tg, MU_EARTH)
-
-    impulses, clf_values = propagate_discrete_guidance(
-        guidance=guidance,
-        initial_state=cart_ch,
-        target_state=cart_tg,
-        conv_tol=conv_tol,
-        max_steps=max_steps,
-    )
-
-    total_dv = float(np.sum(np.asarray(impulses.impulse_dvs)))
-    impulse_times = np.asarray(impulses.impulse_times)
-    total_tof = float(impulse_times[-1]) if impulse_times.size > 0 else 0.0
-    num_steps = len(impulses)
-    initial_lyapunov_value = float(clf_values[0])
-    final_clf = float(clf_values[-1])
-    converged = bool(final_clf < conv_tol)
-
-    return (
-        total_dv,
-        total_tof,
-        num_steps,
-        initial_lyapunov_value,
-        converged,
-        final_clf,
-    )
 
 
 def build_legacy_row(

@@ -149,11 +149,14 @@ def propagate_discrete_guidance_rendezvous_j2(
         the same adaptive path with the J2 coefficient set to zero. Default is
         True.
     phase_tol : float or None, optional
-        Phase-aware stopping tolerance in radians. ``None`` (default) stops on
-        the CLF condition only (IQLaw orbit-matching stage). A finite positive
-        value enables direct-mode stopping: stop only when the CLF condition
-        and the actual wrapped phase difference both hold. The physical
-        convergence threshold also uses ``0.01`` rad when this is ``None``.
+        Phase-aware stopping tolerance in radians. ``None`` (default) selects
+        the IQLaw orbit-matching stage contract: stopping is CLF-only and the
+        phase gate is disabled (``phase_required=False``). Direct phase-aware
+        operation requires passing a finite positive value (the study script
+        defaults to ``0.01`` rad): stopping then requires both the CLF
+        condition and the actual wrapped phase difference to hold. The
+        physical convergence diagnostic uses ``0.01`` rad as its phase
+        threshold when this is ``None``.
     j2_rtol : float, optional
         Relative tolerance of the adaptive J2 propagator (static). Default is
         1e-8.

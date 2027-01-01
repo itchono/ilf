@@ -1,3 +1,11 @@
+"""MEE-formulated Ilgen guidance law.
+
+``IlgenDef`` defines the modified-equinoctial CLF used by both the continuous
+:class:`ilf.guidance.laws.Ilgen` and discrete
+:class:`ilf.guidance.laws.ImpIlgen` laws. Both use the MEE state
+``[a, f, g, h, k, L]``; there is no Keplerian-form Ilgen implementation.
+"""
+
 from dataclasses import dataclass
 
 import jax
