@@ -185,6 +185,16 @@ def test_reflection_and_wrap_edge_cases():
         assert 0.0 <= value < 2.0 * np.pi
         assert wrap_to_pi(value - anchor) == pytest.approx(offset, abs=1e-12)
 
+    # Floating-point modulo can produce exactly 2*pi for tiny negative sums;
+    # circular_offset clamps it to 0.0 to preserve [0, 2*pi).
+    assert circular_offset(0.0, -1e-17) == 0.0
+    assert circular_offset(-1e-16, 0.0) == 0.0
+    edge_values = circular_offset(
+        np.array([0.0, -1e-16, 2.0 * np.pi]), np.array([-1e-17, 0.0, 0.0])
+    )
+    assert np.all(edge_values >= 0.0)
+    assert np.all(edge_values < 2.0 * np.pi)
+
 
 def test_validate_cases_rejects_invariant_violations():
     data = generate_cases(5, seed=7)
@@ -252,7 +262,13 @@ def test_csv_metadata_roundtrip_and_loader(tmp_path):
     lines = csv_path.read_text(encoding="utf-8").splitlines()
     assert lines[0] == ",".join(CASE_COLUMNS)
     assert len(lines) == 10
-    assert csv.reader([lines[1]]) is not None
+    rows = list(csv.reader(lines))
+    assert len(rows) == 10
+    assert all(len(row) == len(CASE_COLUMNS) for row in rows)
+    assert rows[1][0] == "1"
+    assert [float(value) for value in rows[1][1:]] == pytest.approx(
+        expected[0, 1:].tolist(), rel=0.0, abs=1e-12
+    )
 
     loaded = load_cases(csv_path)
     np.testing.assert_allclose(loaded, expected, rtol=0.0, atol=1e-12)

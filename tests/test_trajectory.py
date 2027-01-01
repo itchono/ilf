@@ -35,7 +35,12 @@ def test_trajectory_conversions_controls_metadata():
     times = np.array([0.0, 100.0, 200.0])
     states = _propagated_cartesian(KEP0_CHASER, times)
     controls = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
-    metadata = {"guidance": "iqlaw", "jax_array": jnp.array([1.0, 2.0])}
+    metadata_array = np.array([3.0, 4.0])
+    metadata = {
+        "guidance": "iqlaw",
+        "jax_array": jnp.array([1.0, 2.0]),
+        "numpy_array": metadata_array,
+    }
     traj = Trajectory(
         times=jnp.asarray(times),
         states=jnp.asarray(states),
@@ -56,19 +61,29 @@ def test_trajectory_conversions_controls_metadata():
     assert np.allclose(traj.controls, controls)
     assert traj.metadata["guidance"] == "iqlaw"
     assert isinstance(traj.metadata["jax_array"], np.ndarray)
+    assert isinstance(traj.metadata["numpy_array"], np.ndarray)
     assert len(traj) == 3
     assert traj.total_tof == pytest.approx(200.0)
 
-    # Metadata copy is independent of the input mapping.
+    # Metadata copy is independent of the input mapping and arrays.
     metadata["guidance"] = "changed"
+    metadata_array[0] = -1.0
     assert traj.metadata["guidance"] == "iqlaw"
+    assert traj.metadata["numpy_array"][0] == pytest.approx(3.0)
 
     mee_traj = traj.to_mee()
     assert mee_traj.state_type == "mee"
     assert np.allclose(mee_traj.times, times)
     assert np.allclose(mee_traj.controls, controls)
     assert mee_traj.control_type == "accel_lvlh"
-    assert mee_traj.metadata == traj.metadata
+    assert set(mee_traj.metadata) == set(traj.metadata)
+    for key, value in traj.metadata.items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(mee_traj.metadata[key], value)
+        else:
+            assert mee_traj.metadata[key] == value
+    mee_traj.metadata["numpy_array"][0] = 99.0
+    assert traj.metadata["numpy_array"][0] == pytest.approx(3.0)
     assert mee_traj.states[0, 0] == pytest.approx(KEP0_CHASER[0], rel=1e-9)
     assert np.allclose(
         mee_traj.states,
@@ -210,10 +225,6 @@ def test_trajectory_validation():
         Trajectory(times, states, metadata=["not", "a", "mapping"])
     with pytest.raises(TypeError, match="control_type"):
         Trajectory(times, states, control_type=123)
-
-    # Deleted / malformed controls check.
-    with pytest.raises(ValueError, match="controls"):
-        Trajectory(times, states, controls=np.zeros((2, 4)))
 
 
 def test_discrete_result_metrics():

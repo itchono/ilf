@@ -192,6 +192,9 @@ def test_build_guidance_law_params_gamma_and_state_type(law, gamma, state_type):
     override = mc.build_guidance(law, gamma=37.5)
     assert override.gamma == pytest.approx(37.5)
     assert mc.resolve_gamma(law) == pytest.approx(gamma)
+    for bad_gamma in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="positive and finite"):
+            mc.resolve_gamma(law, bad_gamma)
     with pytest.raises(ValueError, match="Unknown law"):
         mc.build_guidance("magic")
 
@@ -584,8 +587,12 @@ def test_monte_carlo_script_parse_args_defaults(monte_carlo_script):
         module.parse_args(["--law", "magic"])
     with pytest.raises(SystemExit):
         module.parse_args(["--max-steps", "0"])
-    with pytest.raises(SystemExit):
-        module.parse_args(["--conv-tol", "0"])
+    for bad_conv_tol in ("0", "-1", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            module.parse_args(["--conv-tol", bad_conv_tol])
+    for bad_gamma in ("0", "-5", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            module.parse_args(["--gamma", bad_gamma])
     with pytest.raises(SystemExit):
         module.parse_args(["--limit", "0"])
     with pytest.raises(SystemExit):

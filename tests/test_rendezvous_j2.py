@@ -277,7 +277,11 @@ def test_j2_rendezvous_target_moves_under_j2_and_extras_units():
         final_vel_err / np.linalg.norm(extras["target_cart_final"][3:])
     )
     assert extras["clf_converged"] is True
+    # phase_tol=None selects the IQLaw stage contract: no phase gate is
+    # enforced (direct mode requires passing a finite positive phase_tol).
     assert extras["phase_required"] is False
+    assert extras["phase_tol"] is None
+    assert extras["phase_tol_effective"] == pytest.approx(0.01)
     assert extras["converged"] is True
     assert extras["termination_reason"] == "converged"
     assert metadata["converged"] is True
@@ -355,6 +359,8 @@ def test_j2_rendezvous_direct_phase_aware_stop_and_phase_tol_effect():
         guidance, mee0, meet, phase_tol=100.0, **kwargs
     )
     assert loose.extras["converged"] is True
+    assert loose.extras["phase_required"] is True
+    assert loose.extras["phase_tol"] == pytest.approx(100.0)
     assert loose.extras["clf_converged"] is True
     assert loose.extras["phase_converged"] is True
     assert loose.extras["termination_reason"] == "converged"

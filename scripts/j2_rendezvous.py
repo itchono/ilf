@@ -566,7 +566,7 @@ def evaluate_terminal_strategy(
             n_rev=int(args.n_rev),
             j2=float(j2),
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - keep per-row failure safety
         row["status"] = "lambert_failed"
         row["error"] = f"{type(exc).__name__}: {exc}"
         return row
@@ -603,7 +603,7 @@ def evaluate_terminal_strategy(
             total_tof_h=total_tof / 3600.0,
             total_impulses=len(merged),
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - keep per-row failure safety
         row["status"] = "merge_failed"
         row["error"] = f"{type(exc).__name__}: {exc}"
         return row
@@ -634,7 +634,7 @@ def evaluate_terminal_strategy(
             solver=str(args.j2_solver),
             units="canonical",
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - keep per-row failure safety
         row["status"] = "terminal_eval_failed"
         row["error"] = f"{type(exc).__name__}: {exc}"
         return row
@@ -738,7 +738,7 @@ def run_case_mode(
             for strategy in ("baseline", "aim")
         ]
         return rows, stage
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - keep per-row failure safety
         return _error_rows(case_name, mode, exc), None
 
 

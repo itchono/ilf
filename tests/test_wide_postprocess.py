@@ -5,11 +5,13 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from ilf.converters import keplerian_to_cartesian
-from ilf.nondim import MU_EARTH
+from ilf.converters import keplerian_to_cartesian, keplerian_to_mee
+from ilf.guidance.qlaw import est_dv_go
+from ilf.nondim import LU, MU_EARTH, TU, nondimensionalize_elements
 from ilf.sequence import ImpulseSequence
 from ilf.studies import mc
 from ilf.studies import postprocess as postprocess_lib
@@ -290,14 +292,32 @@ def test_classify_runs_and_summary_counts(tmp_path):
     assert "iccm" in result.summary_text
     assert "Comparison across laws" in result.summary_text
 
-    summary_rows = list(
-        csv.DictReader(
-            result.summary_csv_path.read_text(encoding="utf-8").splitlines()
-        )
-    )
+    summary_lines = result.summary_csv_path.read_text(
+        encoding="utf-8"
+    ).splitlines()
+    summary_header = summary_lines[0].split(",")
+    assert summary_header == postprocess_lib.SUMMARY_COLUMNS
+    assert len(summary_header) == len(set(summary_header))
+    assert summary_header.count("n_nonfinite") == 1
+    assert summary_header.count("n_exception") == 1
+    summary_rows = list(csv.DictReader(summary_lines))
     assert len(summary_rows) == 3
     assert {row["law"] for row in summary_rows} == {"iccm", "iqlaw", "impilgen"}
     assert float(summary_rows[0]["n_total"]) == 4.0
+
+
+def test_summary_columns_are_unique_and_cover_status_and_categories():
+    columns = postprocess_lib.SUMMARY_COLUMNS
+    assert len(set(columns)) == len(columns)
+    assert columns.count("n_nonfinite") == 1
+    assert columns.count("n_exception") == 1
+    for status_col in postprocess_lib.STATUS_COUNT_COLUMNS:
+        assert status_col in columns
+    for category in postprocess_lib.PROBLEM_CATEGORY_ORDER:
+        assert f"n_{category}" in columns
+    # Status categories are not expanded twice.
+    assert "nonfinite" not in postprocess_lib.SUMMARY_CATEGORY_ORDER
+    assert "exception" not in postprocess_lib.SUMMARY_CATEGORY_ORDER
 
 
 def test_problem_cases_csv_and_threshold_overrides(tmp_path):
@@ -505,9 +525,19 @@ def test_legacy_postprocess_behavior_preserved(tmp_path, postprocess_module):
         columns_ext, data_ext
     )
     assert mask_ext.tolist() == [True, False]
-    dv_est = postprocess_module.estimate_dv_ms(valid_ext[:, 0:6], valid_ext[:, 6:12])
+    dv_est = postprocess_module.estimate_dv_ms(
+        valid_ext[:, 0:6], valid_ext[:, 6:12]
+    )
     assert dv_est.shape == (1,)
     assert np.isfinite(dv_est[0]) and dv_est[0] > 0
+    ch_mee_nd = nondimensionalize_elements(
+        keplerian_to_mee(jnp.asarray(valid_ext[0, 0:6]))
+    )
+    tg_mee_nd = nondimensionalize_elements(
+        keplerian_to_mee(jnp.asarray(valid_ext[0, 6:12]))
+    )
+    expected_dv_ms = float(est_dv_go(ch_mee_nd, tg_mee_nd)) * float(LU / TU)
+    assert dv_est[0] == pytest.approx(expected_dv_ms, rel=1e-12)
 
     postprocess_module.main([str(path)])
     results_pdf = tmp_path / "mc_results.pdf"
@@ -515,6 +545,33 @@ def test_legacy_postprocess_behavior_preserved(tmp_path, postprocess_module):
     assert results_pdf.exists() and est_pdf.exists()
     assert results_pdf.read_bytes().startswith(b"%PDF-")
     assert est_pdf.read_bytes().startswith(b"%PDF-")
+
+
+def test_estimate_dv_ms_chunk_boundary_consistency():
+    n_rows = 2050
+    rng = np.random.default_rng(20261231)
+    ch = np.tile(CH_BASE, (n_rows, 1))
+    tg = np.tile(TG_BASE, (n_rows, 1))
+    ch[:, 0] = 7000e3 + rng.uniform(0.0, 800e3, n_rows)
+    ch[:, 1] = rng.uniform(0.0, 0.03, n_rows)
+    tg[:, 0] = 7000e3 + rng.uniform(0.0, 800e3, n_rows)
+    tg[:, 1] = rng.uniform(0.0, 0.03, n_rows)
+
+    dv_est = postprocess_lib.estimate_dv_ms(ch, tg)
+    assert dv_est.shape == (n_rows,)
+    assert np.all(np.isfinite(dv_est))
+
+    # Check rows around the 2048-row chunk boundary against the scalar
+    # repo scaling convention est_dv_go(nd_mee) * LU / TU.
+    for index in (0, 2047, 2048, 2049):
+        ch_nd = nondimensionalize_elements(
+            keplerian_to_mee(jnp.asarray(ch[index]))
+        )
+        tg_nd = nondimensionalize_elements(
+            keplerian_to_mee(jnp.asarray(tg[index]))
+        )
+        expected = float(est_dv_go(ch_nd, tg_nd)) * float(LU / TU)
+        assert dv_est[index] == pytest.approx(expected, rel=1e-12)
 
 
 def test_parse_args_and_input_path_compatibility(postprocess_module):

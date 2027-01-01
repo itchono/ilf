@@ -93,13 +93,13 @@ def normalize_law(law: str) -> str:
 
 
 def resolve_gamma(law: str, gamma: float | None = None) -> float:
-    """Resolve the default damping multiplier for a guidance law."""
+    """Resolve and validate the damping multiplier for a guidance law."""
     law_key = normalize_law(law)
     if gamma is None:
         return float(LAW_DEFAULTS[law_key])
     gamma_value = float(gamma)
-    if not np.isfinite(gamma_value):
-        raise ValueError("gamma must be finite")
+    if not np.isfinite(gamma_value) or gamma_value <= 0.0:
+        raise ValueError("gamma must be positive and finite")
     return gamma_value
 
 

@@ -83,16 +83,26 @@ FIGURE_CATEGORY_PRIORITY = (
     "exception",
 )
 STAT_KEYS = ("median", "mean", "q25", "q75", "p95")
-SUMMARY_COLUMNS = [
-    "law",
-    "n_total",
+STATUS_COUNT_COLUMNS = (
     "n_converged",
     "n_max_steps",
     "n_nonfinite",
     "n_exception",
     "n_other_status",
+)
+# ``nonfinite`` and ``exception`` are already status columns; emit each
+# category count exactly once in SUMMARY_COLUMNS.
+SUMMARY_CATEGORY_ORDER = tuple(
+    category
+    for category in PROBLEM_CATEGORY_ORDER
+    if f"n_{category}" not in STATUS_COUNT_COLUMNS
+)
+SUMMARY_COLUMNS = [
+    "law",
+    "n_total",
+    *STATUS_COUNT_COLUMNS,
     "success_rate",
-    *[f"n_{category}" for category in PROBLEM_CATEGORY_ORDER],
+    *[f"n_{category}" for category in SUMMARY_CATEGORY_ORDER],
     "n_flagged",
     *[f"conv_total_dv_{key}_ms" for key in STAT_KEYS],
     *[f"conv_total_tof_{key}_h" for key in STAT_KEYS],
@@ -715,7 +725,7 @@ def summarize_wide(
             "n_other_status": n_other,
             "success_rate": success_rate,
         }
-        for category in PROBLEM_CATEGORY_ORDER:
+        for category in SUMMARY_CATEGORY_ORDER:
             row[f"n_{category}"] = int(
                 np.sum(analysis.masks[category] & law_mask)
             )
@@ -1774,6 +1784,8 @@ __all__ = [
     "LEGACY_COLUMNS",
     "PROBLEM_CATEGORY_ORDER",
     "REQUIRED_COLUMNS",
+    "STATUS_COUNT_COLUMNS",
+    "SUMMARY_CATEGORY_ORDER",
     "SUMMARY_COLUMNS",
     "ProblemAnalysis",
     "WidePostprocessResult",

@@ -376,6 +376,10 @@ def test_rendezvous_config_modes_and_validation():
         RendezvousConfig(max_steps=0)
     with pytest.raises(ValueError):
         RendezvousConfig(trajectory_samples=1)
+    with pytest.raises(ValueError, match="mu"):
+        RendezvousConfig(mu=2.0 * MU_EARTH)
+    with pytest.raises(ValueError, match="mu"):
+        RendezvousConfig(mu=float("nan"))
 
 
 def test_circular_coplanar_plan_and_assemble_stage():
@@ -835,5 +839,17 @@ def test_evaluate_j2_terminal_rendezvous_failure_and_si_units():
             tof * TU,
             j2=J2_EARTH,
             units="si",
+            mu=2.0,
+        )
+    with pytest.raises(ValueError, match="mu=1.0"):
+        evaluate_j2_terminal_rendezvous(
+            chaser_state,
+            target_state,
+            plan.dv1,
+            plan.dv2,
+            tof,
+            plan=plan,
+            j2=J2_EARTH,
+            units="canonical",
             mu=2.0,
         )

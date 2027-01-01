@@ -132,10 +132,17 @@ def circular_offset(
     anchor: np.ndarray | float,
     offset: np.ndarray | float,
 ) -> float | np.ndarray:
-    """Add an offset and wrap the result into ``[0, 2*pi)``."""
+    """Add an offset and wrap the result into ``[0, 2*pi)``.
+
+    Floating-point modulo can return exactly ``2*pi`` (for example a tiny
+    negative sum); those values are clamped to ``0.0`` so results always
+    satisfy ``0 <= value < 2*pi``.
+    """
+    two_pi = 2.0 * np.pi
     arr = (np.asarray(anchor, dtype=float) + np.asarray(offset, dtype=float)) % (
-        2.0 * np.pi
+        two_pi
     )
+    arr = np.where(arr >= two_pi, 0.0, arr)
     if arr.ndim == 0:
         return float(arr)
     return arr

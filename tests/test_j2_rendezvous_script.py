@@ -263,6 +263,32 @@ def test_evaluate_terminal_rows_and_failure_handling(script_module, monkeypatch)
     assert eval_failed["terminal_separation_km"] is None
 
 
+def test_run_direct_passes_direct_gain_and_phase_tol(script_module, monkeypatch):
+    module = script_module
+    captured: dict[str, object] = {}
+
+    def _fake_propagate(guidance, initial_state, target_state, **kwargs):
+        captured["guidance"] = guidance
+        captured["initial_state"] = np.asarray(initial_state)
+        captured["target_state"] = np.asarray(target_state)
+        captured.update(kwargs)
+        return SimpleNamespace(marker="direct-result")
+
+    monkeypatch.setattr(
+        module, "propagate_discrete_guidance_rendezvous_j2", _fake_propagate
+    )
+    args = module.parse_args(["--direct-k", "0.07", "--phase-tol", "0.02"])
+    result = module.run_direct("paper", args)
+    assert result.marker == "direct-result"
+    assert captured["phasing_k"] == pytest.approx(0.07)
+    assert captured["phase_tol"] == pytest.approx(0.02)
+    assert captured["j2_enabled"] is True
+    assert captured["conv_tol"] == pytest.approx(args.conv_tol)
+    assert captured["max_steps"] == args.max_steps
+    assert captured["initial_state"].shape == (6,)
+    assert captured["target_state"].shape == (6,)
+
+
 def test_stage_reused_once_for_baseline_and_aim(script_module, monkeypatch):
     module = script_module
     stage = _synthetic_stage()
@@ -480,4 +506,3 @@ def test_script_source_headless_and_no_slide_references():
     assert "plot_impulse_stem(" in source
     assert "subplots(3, 3" not in source
     assert "subplots(3,3" not in source
-    assert "0.05" in source

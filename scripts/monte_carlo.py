@@ -9,6 +9,7 @@ live in :mod:`ilf.studies.legacy`.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -105,7 +106,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     if args.max_steps < 1:
         parser.error("--max-steps must be >= 1")
-    if args.conv_tol <= 0.0 or args.conv_tol != args.conv_tol:
+    if not math.isfinite(args.conv_tol) or args.conv_tol <= 0.0:
         parser.error("--conv-tol must be positive and finite")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be >= 1")
