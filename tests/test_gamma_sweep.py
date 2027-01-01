@@ -962,6 +962,48 @@ def test_gamma_metric_stats_and_plot_builders():
     plt.close(fig_empty)
 
 
+def test_gamma_plot_builders_robust_bounds_clipping_and_log():
+    import matplotlib.pyplot as plt
+
+    rng = np.random.default_rng(0)
+    gammas = np.geomspace(5.0, 2000.0, 1000)
+    values = 10.0 + rng.normal(0.0, 1.0, 1000).clip(-2.0, 2.0)
+    values[-1] = 1e6
+    fig = gs.build_metric_hist_figure(
+        "iccm", gammas, values, ylabel="Metric", log_y=False
+    )
+    ax = fig.axes[0]
+    assert ax.get_ylim()[1] < 1e5
+    notes = [text.get_text() for text in ax.texts]
+    assert any(
+        "p0.5-p99.5" in note and "clipped" in note for note in notes
+    )
+    plt.close(fig)
+
+    fig_custom = gs.build_metric_hist_figure(
+        "iccm",
+        gammas,
+        values,
+        ylabel="Metric",
+        log_y=False,
+        percentiles=(1.0, 99.0),
+    )
+    notes_custom = [text.get_text() for text in fig_custom.axes[0].texts]
+    assert any("p1-p99" in note for note in notes_custom)
+    plt.close(fig_custom)
+
+    positive = np.geomspace(1.0, 1000.0, 1000)
+    positive[-1] = 1e9
+    fig_log = gs.build_metric_hist_figure(
+        "iccm", gammas, positive, ylabel="Metric", log_y=True
+    )
+    ax_log = fig_log.axes[0]
+    assert ax_log.get_yscale() == "log"
+    assert ax_log.get_ylim()[0] > 0.0
+    assert ax_log.get_ylim()[1] < 1e7
+    plt.close(fig_log)
+
+
 def test_safe_final_rp_matches_impulse_states_and_empty_fallback():
     radius = 7100e3
     r0 = np.array([radius, 0.0, 0.0])
@@ -1011,8 +1053,17 @@ def test_cli_parsing_help_and_source_checks(gamma_script, capsys, tmp_path):
     assert defaults.output_dir == Path("results/mc_gamma")
     assert defaults.resume is False
     assert defaults.postprocess_only is False
+    assert defaults.plot_percentiles == (0.5, 99.5)
     assert defaults.max_steps_provided is False
     assert defaults.conv_tol_provided is False
+
+    custom_pct = gamma_script.parse_args(
+        ["--plot-percentiles", "1,99"]
+    )
+    assert custom_pct.plot_percentiles == (1.0, 99.0)
+    for bad_pct in ("99,1", "abc", "1"):
+        with pytest.raises(SystemExit):
+            gamma_script.parse_args(["--plot-percentiles", bad_pct])
 
     parsed = gamma_script.parse_args(
         [
@@ -1069,6 +1120,7 @@ def test_cli_parsing_help_and_source_checks(gamma_script, capsys, tmp_path):
     assert "--gammas" in help_text
     assert "--postprocess-only" in help_text
     assert "--n-cases" in help_text
+    assert "--plot-percentiles" in help_text
 
     # Postprocess-only CLI path does not require the cases CSV to exist.
     post_dir = tmp_path / "post_only"

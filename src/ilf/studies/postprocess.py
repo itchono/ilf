@@ -25,11 +25,13 @@ import jax.numpy as jnp
 import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.ticker import PercentFormatter
 
 from ilf.converters import keplerian_to_cartesian, keplerian_to_mee
 from ilf.guidance.qlaw import est_dv_go
 from ilf.nondim import LU, MU_EARTH, TU, nondimensionalize_elements
 from ilf.plotting import (
+    DEFAULT_PLOT_PERCENTILES,
     FIG_LARGE,
     FIG_SMALL,
     apply_style,
@@ -37,6 +39,8 @@ from ilf.plotting import (
     plot_elements,
     plot_impulse_stem,
     plot_trajectory_3d,
+    robust_limits,
+    validate_percentiles,
 )
 from ilf.trajectory import Trajectory
 
@@ -904,6 +908,43 @@ def _placeholder(ax: Any, text: str = "No finite data") -> None:
     )
 
 
+_LAW_COLORS = {
+    "iccm": "tab:blue",
+    "iqlaw": "tab:orange",
+    "impilgen": "tab:green",
+}
+
+
+def _add_note(
+    ax: Any,
+    text: str,
+    *,
+    x: float = 0.98,
+    y: float = 0.03,
+    ha: str = "right",
+    va: str = "bottom",
+) -> None:
+    """Add a small readable note (e.g. clipped-range info) to an axis."""
+    if not text:
+        return
+    ax.text(
+        x,
+        y,
+        text,
+        transform=ax.transAxes,
+        ha=ha,
+        va=va,
+        fontsize=5.8,
+        bbox={
+            "facecolor": "white",
+            "edgecolor": "none",
+            "alpha": 0.78,
+            "pad": 1.0,
+        },
+        zorder=30,
+    )
+
+
 def _conditional_values(
     table: WideTable,
     law_key: str,
@@ -931,9 +972,23 @@ def _plot_sampling_distributions(features: dict[str, np.ndarray], path: Path) ->
         ch = ch[np.isfinite(ch)]
         tg = tg[np.isfinite(tg)]
         if ch.size:
-            ax.hist(ch, bins=30, histtype="step", label="Chaser")
+            ax.hist(
+                ch,
+                bins=30,
+                histtype="step",
+                color="black",
+                linestyle="-",
+                label="Chaser",
+            )
         if tg.size:
-            ax.hist(tg, bins=30, histtype="step", label="Target")
+            ax.hist(
+                tg,
+                bins=30,
+                histtype="step",
+                color="tab:red",
+                linestyle="--",
+                label="Target",
+            )
         ax.set_xlabel(label)
         ax.set_ylabel("Count")
         if ch.size or tg.size:
@@ -999,15 +1054,15 @@ def _plot_success_rates(
         for xi, rate, count in zip(x, rates, counts, strict=True):
             ax.text(
                 xi,
-                min(rate + 0.02, 1.05),
-                f"N={count}",
+                min(rate + 0.02, 1.06),
+                f"{rate * 100:.2f}%\nN={count}",
                 ha="center",
                 va="bottom",
-                fontsize=7,
+                fontsize=6,
             )
         ax.set_xticks(x)
         ax.set_xticklabels(laws)
-        ax.set_ylim(0.0, 1.1)
+        ax.set_ylim(0.0, 1.18)
         ax.set_ylabel("Success rate (converged / all)")
     ax.set_xlabel("Guidance law")
     ax.set_title("Wide campaign success rate")
@@ -1026,26 +1081,64 @@ def _plot_dv_tof_ecdf(
     table: WideTable,
     laws: list[str],
     path: Path,
+    *,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> Path:
+    lower_pct, upper_pct = validate_percentiles(percentiles)
     fig, axes = plt.subplots(1, 2, figsize=FIG_LARGE)
-    for law_key in laws:
-        dv = _conditional_values(table, law_key, "total_dv")
-        tof = _conditional_values(table, law_key, "total_tof", scale=1.0 / 3600.0)
-        _plot_ecdf(axes[0], dv, f"{law_key} (N={dv.size})")
-        _plot_ecdf(axes[1], tof, f"{law_key} (N={tof.size})")
-    for ax, label in zip(
-        axes,
-        (r"Total $\Delta v$ (m/s)", "Total time of flight (h)"),
-        strict=True,
+    panels = [
+        (
+            "total_dv",
+            1.0,
+            r"Total $\Delta v$ (m/s)",
+            r"Conditional $\Delta v$ ECDF",
+            False,
+        ),
+        (
+            "total_tof",
+            1.0 / 3600.0,
+            "Total time of flight (h)",
+            "Conditional ToF ECDF",
+            True,
+        ),
+    ]
+    for ax, (column, scale, label, title, log_x) in zip(
+        axes, panels, strict=True
     ):
+        parts: list[np.ndarray] = []
+        for law_key in laws:
+            values = _conditional_values(table, law_key, column, scale=scale)
+            if log_x:
+                values = values[values > 0.0]
+            parts.append(values)
+            _plot_ecdf(ax, values, f"{law_key} (N={values.size})")
+        all_values = np.concatenate(parts) if parts else np.empty(0)
         ax.set_xlabel(label)
         ax.set_ylabel("Empirical CDF")
+        ax.set_title(title)
         if ax.lines:
-            ax.legend(fontsize=7)
+            limits = robust_limits(
+                all_values,
+                lower_pct=lower_pct,
+                upper_pct=upper_pct,
+                log=log_x,
+                include_zero=not log_x,
+            )
+            if log_x:
+                ax.set_xscale("log")
+            if limits.n_finite:
+                ax.set_xlim(limits.lower, limits.upper)
+                _add_note(
+                    ax,
+                    limits.annotation("x"),
+                    x=0.02,
+                    y=0.97,
+                    ha="left",
+                    va="top",
+                )
+            ax.legend(fontsize=7, loc="lower right")
         else:
             _placeholder(ax, "No converged runs")
-    axes[0].set_title(r"Conditional $\Delta v$ ECDF")
-    axes[1].set_title("Conditional ToF ECDF")
     fig.suptitle("Converged-only distributions by law")
     return _save_fig(fig, path)
 
@@ -1054,42 +1147,94 @@ def _plot_dv_tof_distributions(
     table: WideTable,
     laws: list[str],
     path: Path,
+    *,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> Path:
+    lower_pct, upper_pct = validate_percentiles(percentiles)
     fig, axes = plt.subplots(2, 2, figsize=FIG_LARGE)
     metrics = [
-        ("total_dv", 1.0, r"Total $\Delta v$ (m/s)"),
-        ("total_tof", 1.0 / 3600.0, "Total ToF (h)"),
+        ("total_dv", 1.0, r"Total $\Delta v$ (m/s)", False),
+        ("total_tof", 1.0 / 3600.0, "Total ToF (h)", True),
     ]
-    for col, (column, scale, label) in enumerate(metrics):
+    for col, (column, scale, label, use_log) in enumerate(metrics):
         hist_ax = axes[0, col]
         box_ax = axes[1, col]
         box_data: list[np.ndarray] = []
         box_labels: list[str] = []
+        series: list[tuple[str, np.ndarray]] = []
+        parts: list[np.ndarray] = []
         for law_key in laws:
             values = _conditional_values(
                 table, law_key, column, scale=scale
             )
             if values.size == 0:
                 continue
-            hist_ax.hist(
-                values,
-                bins=20,
-                histtype="step",
-                label=f"{law_key} (N={values.size})",
-            )
+            series.append((law_key, values))
+            parts.append(values)
+        all_values = np.concatenate(parts) if parts else np.empty(0)
+        limits = robust_limits(
+            all_values,
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            log=use_log,
+            include_zero=not use_log,
+        )
+        for law_key, values in series:
+            color = _LAW_COLORS.get(law_key, "black")
+            if use_log and limits.n_finite:
+                bins: Any = np.geomspace(limits.lower, limits.upper, 26)
+                hist_ax.hist(
+                    values,
+                    bins=bins,
+                    histtype="step",
+                    color=color,
+                    label=f"{law_key} (N={values.size})",
+                )
+            elif limits.n_finite:
+                hist_ax.hist(
+                    values,
+                    bins=24,
+                    range=(limits.lower, limits.upper),
+                    histtype="step",
+                    color=color,
+                    label=f"{law_key} (N={values.size})",
+                )
+            else:
+                hist_ax.hist(
+                    values,
+                    bins=24,
+                    histtype="step",
+                    color=color,
+                    label=f"{law_key} (N={values.size})",
+                )
             box_data.append(values)
             box_labels.append(f"{law_key}\nN={values.size}")
         hist_ax.set_xlabel(label)
         hist_ax.set_ylabel("Count")
+        if use_log and limits.n_finite:
+            hist_ax.set_xscale("log")
+        if limits.n_finite:
+            hist_ax.set_xlim(limits.lower, limits.upper)
         if hist_ax.lines or len(hist_ax.patches) > 0:
             hist_ax.legend(fontsize=7)
+            _add_note(hist_ax, limits.annotation("x"), y=0.97, va="top")
         else:
             _placeholder(hist_ax, "No converged runs")
         box_ax.set_ylabel(label)
         if box_data:
-            box_ax.boxplot(box_data)
+            box_ax.boxplot(box_data, showfliers=False)
             box_ax.set_xticks(range(1, len(box_data) + 1))
             box_ax.set_xticklabels(box_labels, fontsize=7)
+            if use_log and limits.n_finite:
+                box_ax.set_yscale("log")
+            if limits.n_finite:
+                box_ax.set_ylim(limits.lower, limits.upper)
+                _add_note(
+                    box_ax,
+                    limits.annotation("y") + "; fliers hidden",
+                    y=0.97,
+                    va="top",
+                )
         else:
             _placeholder(box_ax, "No converged runs")
         hist_ax.set_title(f"Histogram: {label}")
@@ -1098,42 +1243,82 @@ def _plot_dv_tof_distributions(
     return _save_fig(fig, path)
 
 
-def _plot_failure_rate(ax: Any, x: np.ndarray, fail: np.ndarray, xlabel: str) -> None:
+def _plot_failure_rate(
+    ax: Any,
+    x: np.ndarray,
+    fail: np.ndarray,
+    xlabel: str,
+    *,
+    law_masks: dict[str, np.ndarray],
+    laws: list[str],
+    log_x: bool = False,
+) -> None:
+    """Plot per-law binned failure-rate curves vs a feature."""
     x_arr = np.asarray(x, dtype=float)
     fail_arr = np.asarray(fail, dtype=bool)
-    mask = np.isfinite(x_arr)
-    x_arr = x_arr[mask]
-    fail_arr = fail_arr[mask]
-    if x_arr.size == 0:
+    finite = np.isfinite(x_arr)
+    if log_x:
+        finite &= x_arr > 0.0
+    x_finite = x_arr[finite]
+    if x_finite.size == 0:
         _placeholder(ax)
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Failure rate")
         return
-    if np.allclose(x_arr, x_arr[0]):
-        ax.plot([x_arr[0]], [float(np.mean(fail_arr))], marker="o", linestyle="none")
+    if log_x:
+        edges = np.unique(
+            np.exp(np.quantile(np.log(x_finite), np.linspace(0.0, 1.0, 11)))
+        )
     else:
-        edges = np.unique(np.quantile(x_arr, np.linspace(0.0, 1.0, 11)))
-        if edges.size < 2:
-            ax.plot(
-                [x_arr[0]], [float(np.mean(fail_arr))], marker="o", linestyle="none"
-            )
+        edges = np.unique(
+            np.quantile(x_finite, np.linspace(0.0, 1.0, 11))
+        )
+    max_rate = 0.0
+    for law_key in laws:
+        mask = finite & law_masks.get(
+            law_key, np.zeros(fail_arr.shape, dtype=bool)
+        )
+        if not np.any(mask):
+            continue
+        x_law = x_arr[mask]
+        fail_law = fail_arr[mask]
+        if edges.size < 2 or np.allclose(x_law, x_law[0]):
+            centers = np.asarray([float(np.median(x_law))])
+            rates = np.asarray([float(np.mean(fail_law))])
         else:
             bin_index = np.clip(
-                np.searchsorted(edges, x_arr, side="right") - 1,
+                np.searchsorted(edges, x_law, side="right") - 1,
                 0,
                 edges.size - 2,
             )
-            centers: list[float] = []
-            rates: list[float] = []
+            centers_list: list[float] = []
+            rates_list: list[float] = []
             for index in range(edges.size - 1):
                 selected = bin_index == index
                 if np.any(selected):
-                    centers.append(float(np.median(x_arr[selected])))
-                    rates.append(float(np.mean(fail_arr[selected])))
-            ax.plot(centers, rates, marker="o", markersize=3, linewidth=1.0)
+                    centers_list.append(float(np.median(x_law[selected])))
+                    rates_list.append(float(np.mean(fail_law[selected])))
+            centers = np.asarray(centers_list)
+            rates = np.asarray(rates_list)
+        if rates.size == 0:
+            continue
+        max_rate = max(max_rate, float(np.max(rates)))
+        ax.plot(
+            centers,
+            rates,
+            marker="o",
+            markersize=3,
+            linewidth=1.0,
+            color=_LAW_COLORS.get(law_key, "black"),
+            label=law_key,
+        )
+    if log_x:
+        ax.set_xscale("log")
     ax.set_xlabel(xlabel)
     ax.set_ylabel("Failure rate")
-    ax.set_ylim(-0.05, 1.05)
+    y_top = max(0.05, min(1.0, max_rate * 1.2)) if max_rate > 0.0 else 0.05
+    ax.set_ylim(0.0, y_top)
+    ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
 
 
 def _plot_failure_vs_features(
@@ -1143,6 +1328,10 @@ def _plot_failure_vs_features(
     path_offsets: Path,
 ) -> tuple[Path, Path]:
     fail = table.status != "converged"
+    laws = _law_order(table.law)
+    law_masks = {
+        law_key: table.law == law_key for law_key in laws
+    }
     fig_elem, axes_elem = plt.subplots(2, 2, figsize=FIG_LARGE)
     element_panels = [
         ("a (km)", "a_ch_km"),
@@ -1151,24 +1340,33 @@ def _plot_failure_vs_features(
         (r"$\Delta a$ (km)", "delta_a_km"),
     ]
     for ax, (label, key) in zip(axes_elem.ravel(), element_panels, strict=True):
-        _plot_failure_rate(ax, features[key], fail, label)
+        _plot_failure_rate(
+            ax, features[key], fail, label, law_masks=law_masks, laws=laws
+        )
+    axes_elem[0, 0].legend(fontsize=6, loc="best")
     fig_elem.suptitle("Failure rate (status != converged) vs element features")
     _save_fig(fig_elem, path_elements)
 
     fig_off, axes_off = plt.subplots(2, 2, figsize=FIG_LARGE)
     offset_panels = [
-        (r"$\Delta i$ (deg)", "delta_i_deg"),
-        (r"$\Delta\Omega$ (deg)", "delta_raan_deg"),
-        (r"$\Delta\omega$ (deg)", "delta_argp_deg"),
-        ("Initial CLF", "initial_clf"),
+        (r"$\Delta i$ (deg)", "delta_i_deg", False),
+        (r"$\Delta\Omega$ (deg)", "delta_raan_deg", False),
+        (r"$\Delta\omega$ (deg)", "delta_argp_deg", False),
+        ("Initial CLF", "initial_clf", True),
     ]
-    for ax, (label, key) in zip(axes_off.ravel(), offset_panels, strict=True):
-        _plot_failure_rate(ax, features[key], fail, label)
-        if key == "initial_clf":
-            values = features[key]
-            finite = values[np.isfinite(values)]
-            if finite.size and np.all(finite > 0.0):
-                ax.set_xscale("log")
+    for ax, (label, key, log_x) in zip(
+        axes_off.ravel(), offset_panels, strict=True
+    ):
+        _plot_failure_rate(
+            ax,
+            features[key],
+            fail,
+            label,
+            law_masks=law_masks,
+            laws=laws,
+            log_x=log_x,
+        )
+    axes_off[0, 0].legend(fontsize=6, loc="best")
     fig_off.suptitle("Failure rate (status != converged) vs spawn offsets / CLF")
     _save_fig(fig_off, path_offsets)
     return path_elements, path_offsets
@@ -1202,7 +1400,14 @@ def _plot_failure_scatter(
             alpha=0.8,
             label="failure",
         )
-        axes[0].legend(fontsize=7)
+        axes[0].legend(
+            fontsize=7,
+            loc="upper right",
+            frameon=True,
+            facecolor="white",
+            framealpha=0.85,
+            edgecolor="none",
+        )
     else:
         _placeholder(axes[0])
     axes[0].set_xlabel(r"$\Delta i$ (deg)")
@@ -1235,7 +1440,10 @@ def _plot_initial_clf_vs_dv(
     table: WideTable,
     laws: list[str],
     path: Path,
+    *,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> Path:
+    lower_pct, upper_pct = validate_percentiles(percentiles)
     path.parent.mkdir(parents=True, exist_ok=True)
     with PdfPages(path) as pdf:
         pages = laws if laws else [None]
@@ -1251,10 +1459,52 @@ def _plot_initial_clf_vs_dv(
                 x = table.numeric("initial_lyapunov_value")[mask]
                 y = table.numeric("total_dv")[mask]
                 if x.size:
-                    hb = ax.hexbin(
-                        x, y, gridsize=40, cmap="Blues", bins="log", mincnt=1
+                    x_limits = robust_limits(
+                        x,
+                        lower_pct=lower_pct,
+                        upper_pct=upper_pct,
+                        log=True,
                     )
-                    fig.colorbar(hb, ax=ax, label="Counts")
+                    y_limits = robust_limits(
+                        y,
+                        lower_pct=lower_pct,
+                        upper_pct=upper_pct,
+                        include_zero=True,
+                    )
+                    inside = (
+                        (x > 0.0)
+                        & (x >= x_limits.lower)
+                        & (x <= x_limits.upper)
+                        & (y >= y_limits.lower)
+                        & (y <= y_limits.upper)
+                    )
+                    if (
+                        np.any(inside)
+                        and x_limits.n_finite
+                        and y_limits.n_finite
+                    ):
+                        hb = ax.hexbin(
+                            x[inside],
+                            y[inside],
+                            gridsize=40,
+                            cmap="Blues",
+                            bins="log",
+                            mincnt=1,
+                            xscale="log",
+                        )
+                        fig.colorbar(hb, ax=ax, label="Counts")
+                        ax.set_xscale("log")
+                        ax.set_xlim(x_limits.lower, x_limits.upper)
+                        ax.set_ylim(y_limits.lower, y_limits.upper)
+                        _add_note(
+                            ax,
+                            f"{x_limits.annotation('x')}\n"
+                            f"{y_limits.annotation('y')}",
+                            x=0.98,
+                            y=0.03,
+                        )
+                    else:
+                        _placeholder(ax, "No plottable rows")
                 else:
                     _placeholder(ax, "No finite rows")
                 ax.set_xlabel("Initial Nondimensional CLF Value")
@@ -1271,7 +1521,10 @@ def _plot_est_dv_vs_actual(
     table: WideTable,
     laws: list[str],
     path: Path,
+    *,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> Path:
+    lower_pct, upper_pct = validate_percentiles(percentiles)
     relevant = [law_key for law_key in ("iccm", "iqlaw") if law_key in laws]
     path.parent.mkdir(parents=True, exist_ok=True)
     ch_columns = STATE_COLUMNS[:6]
@@ -1289,7 +1542,8 @@ def _plot_est_dv_vs_actual(
             for column in (*ch_columns, *tg_columns):
                 mask &= np.isfinite(table.numeric(column))
             indices = np.flatnonzero(mask)
-            fig, ax = plt.subplots(figsize=FIG_SMALL)
+            fig, axes = plt.subplots(1, 2, figsize=FIG_LARGE)
+            ax_scatter, ax_ratio = axes
             if indices.size:
                 ch = np.column_stack(
                     [table.numeric(col)[indices] for col in ch_columns]
@@ -1303,35 +1557,193 @@ def _plot_est_dv_vs_actual(
                 x = dv_actual[valid]
                 y = dv_est[valid]
                 if x.size:
-                    hb = ax.hexbin(
-                        x, y, gridsize=40, cmap="Blues", bins="log", mincnt=1
+                    combined = np.concatenate([x, y])
+                    limits = robust_limits(
+                        combined,
+                        lower_pct=lower_pct,
+                        upper_pct=upper_pct,
+                        include_zero=True,
                     )
-                    fig.colorbar(hb, ax=ax, label="Counts")
-                    positive = (x > 0) & (y > 0)
+                    inside = (
+                        (x >= limits.lower)
+                        & (x <= limits.upper)
+                        & (y >= limits.lower)
+                        & (y <= limits.upper)
+                    )
+                    if np.any(inside) and limits.n_finite:
+                        hb = ax_scatter.hexbin(
+                            x[inside],
+                            y[inside],
+                            gridsize=40,
+                            cmap="Blues",
+                            bins="log",
+                            mincnt=1,
+                            extent=(
+                                limits.lower,
+                                limits.upper,
+                                limits.lower,
+                                limits.upper,
+                            ),
+                        )
+                        fig.colorbar(hb, ax=ax_scatter, label="Counts")
+                        ax_scatter.plot(
+                            [limits.lower, limits.upper],
+                            [limits.lower, limits.upper],
+                            color="tab:green",
+                            linewidth=0.9,
+                            label=r"Ideal $\hat{v}=v$",
+                        )
+                        positive = (x > 0.0) & (y > 0.0)
+                        ratio = y[positive] / x[positive]
+                        if ratio.size:
+                            mean_ratio = float(np.mean(ratio))
+                            median_ratio = float(np.median(ratio))
+                            gsd = float(np.exp(np.std(np.log(ratio))))
+                            geo_mean = float(
+                                np.exp(np.mean(np.log(ratio)))
+                            )
+                            ax_scatter.text(
+                                0.03,
+                                0.97,
+                                f"N={x.size}\nmean={mean_ratio:.2f}\n"
+                                f"median={median_ratio:.2f}\nGSD={gsd:.2f}",
+                                transform=ax_scatter.transAxes,
+                                va="top",
+                                fontsize=7,
+                            )
+                            if math.isfinite(geo_mean) and gsd > 0.0:
+                                line_x = np.linspace(
+                                    0.0, limits.upper, 100
+                                )
+                                ax_scatter.fill_between(
+                                    line_x,
+                                    line_x * geo_mean / gsd,
+                                    line_x * geo_mean * gsd,
+                                    color="tab:red",
+                                    alpha=0.18,
+                                    label=(
+                                        r"$\mu_g \pm 1\sigma_g$ "
+                                        rf"($\sigma_g$={gsd:.2f})"
+                                    ),
+                                )
+                        ax_scatter.set_xlim(limits.lower, limits.upper)
+                        ax_scatter.set_ylim(limits.lower, limits.upper)
+                        ax_scatter.legend(
+                            fontsize=6.5,
+                            loc="lower right",
+                            frameon=True,
+                            facecolor="white",
+                            framealpha=0.85,
+                            edgecolor="none",
+                        )
+                        clipped = int(x.size - np.sum(inside))
+                        _add_note(
+                            ax_scatter,
+                            f"p{lower_pct:g}-p{upper_pct:g} axes; "
+                            f"{clipped} pts outside view",
+                            x=0.03,
+                            y=0.03,
+                            ha="left",
+                        )
+                    else:
+                        _placeholder(ax_scatter, "No plottable estimates")
+                    positive = (x > 0.0) & (y > 0.0)
                     ratio = y[positive] / x[positive]
                     if ratio.size:
-                        mean_ratio = float(np.mean(ratio))
-                        median_ratio = float(np.median(ratio))
-                        gsd = float(np.exp(np.std(np.log(ratio))))
-                        ax.text(
-                            0.03,
-                            0.97,
-                            f"N={x.size}\nmean={mean_ratio:.2f}\n"
-                            f"median={median_ratio:.2f}\nGSD={gsd:.2f}",
-                            transform=ax.transAxes,
-                            va="top",
-                            fontsize=7,
+                        log_ratio = np.log(ratio)
+                        log_limits = robust_limits(
+                            log_ratio,
+                            lower_pct=lower_pct,
+                            upper_pct=upper_pct,
                         )
+                        bins = 40
+                        if log_limits.n_finite and log_limits.upper > log_limits.lower:
+                            ax_ratio.hist(
+                                log_ratio,
+                                bins=bins,
+                                range=(log_limits.lower, log_limits.upper),
+                                color="tab:blue",
+                                alpha=0.35,
+                                edgecolor="black",
+                                linewidth=0.4,
+                            )
+                            inside_lr = (
+                                (log_ratio >= log_limits.lower)
+                                & (log_ratio <= log_limits.upper)
+                            )
+                            mu = float(np.mean(log_ratio))
+                            sigma = float(np.std(log_ratio))
+                            if sigma > 0.0 and np.any(inside_lr):
+                                grid = np.linspace(
+                                    log_limits.lower,
+                                    log_limits.upper,
+                                    200,
+                                )
+                                bin_width = (
+                                    log_limits.upper - log_limits.lower
+                                ) / bins
+                                pdf_vals = (
+                                    np.exp(-0.5 * ((grid - mu) / sigma) ** 2)
+                                    / (sigma * math.sqrt(2.0 * math.pi))
+                                    * int(np.sum(inside_lr))
+                                    * bin_width
+                                )
+                                ax_ratio.plot(
+                                    grid,
+                                    pdf_vals,
+                                    color="tab:red",
+                                    linewidth=1.0,
+                                    label="Normal fit (scaled)",
+                                )
+                            ax_ratio.axvline(
+                                mu,
+                                color="tab:orange",
+                                linestyle="--",
+                                linewidth=0.9,
+                                label=rf"$\mu_{{\ln}}={mu:.2f}$",
+                            )
+                            ax_ratio.set_xlim(
+                                log_limits.lower, log_limits.upper
+                            )
+                            _add_note(
+                                ax_ratio,
+                                log_limits.annotation("x"),
+                                x=0.98,
+                                y=0.03,
+                            )
+                            ax_ratio.legend(fontsize=7, loc="upper right")
+                        else:
+                            _placeholder(ax_ratio, "No finite ratios")
+                    else:
+                        _placeholder(ax_ratio, "No positive ratios")
+                    ax_ratio.set_xlabel(
+                        r"$\ln(\Delta\hat v / \Delta v)$"
+                    )
+                    ax_ratio.set_ylabel("Frequency")
+                    ax_ratio.set_title(
+                        f"{law_key}: log ratio distribution (N={ratio.size})"
+                    )
                 else:
-                    _placeholder(ax, "No finite estimates")
-                ax.set_xlabel(r"Actual $\Delta v$ (m/s)")
-                ax.set_ylabel(r"Q-law estimated $\Delta v$ (m/s)")
-                ax.set_title(f"{law_key}: est_dv_go vs actual (N={x.size})")
+                    _placeholder(ax_scatter, "No finite estimates")
+                    _placeholder(ax_ratio, "No finite estimates")
+                    ax_ratio.set_xlabel(
+                        r"$\ln(\Delta\hat v / \Delta v)$"
+                    )
+                    ax_ratio.set_ylabel("Frequency")
+                ax_scatter.set_xlabel(r"Actual $\Delta v$ (m/s)")
+                ax_scatter.set_ylabel(r"Q-law estimated $\Delta v$ (m/s)")
+                ax_scatter.set_title(
+                    f"{law_key}: est_dv_go vs actual (N={x.size})"
+                )
             else:
-                _placeholder(ax, "No finite rows")
-                ax.set_xlabel(r"Actual $\Delta v$ (m/s)")
-                ax.set_ylabel(r"Q-law estimated $\Delta v$ (m/s)")
-                ax.set_title(f"{law_key}: est_dv_go vs actual (N=0)")
+                _placeholder(ax_scatter, "No finite rows")
+                _placeholder(ax_ratio, "No finite rows")
+                ax_scatter.set_xlabel(r"Actual $\Delta v$ (m/s)")
+                ax_scatter.set_ylabel(r"Q-law estimated $\Delta v$ (m/s)")
+                ax_scatter.set_title(f"{law_key}: est_dv_go vs actual (N=0)")
+                ax_ratio.set_xlabel(r"$\ln(\Delta\hat v / \Delta v)$")
+                ax_ratio.set_ylabel("Frequency")
+                ax_ratio.set_title(f"{law_key}: log ratio distribution (N=0)")
             pdf.savefig(fig, bbox_inches="tight")
             plt.close(fig)
     return path
@@ -1342,8 +1754,17 @@ def generate_wide_plots(
     analysis: ProblemAnalysis,
     summary_rows: list[dict[str, Any]],
     output_dir: str | Path,
+    *,
+    plot_percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> list[Path]:
-    """Generate all wide-mode aggregate PDFs into ``output_dir``."""
+    """Generate all wide-mode aggregate PDFs into ``output_dir``.
+
+    Axis bounds for metric plots use robust percentiles configured by
+    ``plot_percentiles`` (default 0.5-99.5); clipped counts are annotated on
+    the figures without altering any summary or CSV statistics.
+    """
+    lower_pct, upper_pct = validate_percentiles(plot_percentiles)
+    percentiles = (lower_pct, upper_pct)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     apply_style()
@@ -1363,11 +1784,19 @@ def generate_wide_plots(
         _plot_success_rates(summary_rows, output_dir / "success_rates.pdf")
     )
     paths.append(
-        _plot_dv_tof_ecdf(table, laws, output_dir / "dv_tof_ecdf.pdf")
+        _plot_dv_tof_ecdf(
+            table,
+            laws,
+            output_dir / "dv_tof_ecdf.pdf",
+            percentiles=percentiles,
+        )
     )
     paths.append(
         _plot_dv_tof_distributions(
-            table, laws, output_dir / "dv_tof_distributions.pdf"
+            table,
+            laws,
+            output_dir / "dv_tof_distributions.pdf",
+            percentiles=percentiles,
         )
     )
     elem_path, off_path = _plot_failure_vs_features(
@@ -1384,12 +1813,18 @@ def generate_wide_plots(
     )
     paths.append(
         _plot_initial_clf_vs_dv(
-            table, laws, output_dir / "initial_clf_vs_dv.pdf"
+            table,
+            laws,
+            output_dir / "initial_clf_vs_dv.pdf",
+            percentiles=percentiles,
         )
     )
     paths.append(
         _plot_est_dv_vs_actual(
-            table, laws, output_dir / "est_dv_vs_actual.pdf"
+            table,
+            laws,
+            output_dir / "est_dv_vs_actual.pdf",
+            percentiles=percentiles,
         )
     )
     return paths
@@ -1716,8 +2151,10 @@ def process_wide(
     max_problem_cases: int = 12,
     problem_max_steps: int = 50,
     problem_conv_tol: float = 1e-6,
+    plot_percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> WidePostprocessResult:
     """Run full wide-mode analysis, summary tables, and figures."""
+    plot_percentiles = validate_percentiles(plot_percentiles)
     input_path = Path(input_path)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1754,7 +2191,11 @@ def process_wide(
         table, analysis, output_dir / "problem_cases.csv"
     )
     plot_paths = generate_wide_plots(
-        table, analysis, summary_rows, output_dir
+        table,
+        analysis,
+        summary_rows,
+        output_dir,
+        plot_percentiles=plot_percentiles,
     )
     problem_figure_paths = generate_problem_case_figures(
         table,

@@ -34,7 +34,14 @@ from matplotlib import pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
 
-from ilf.plotting import FIG_LARGE, FIG_SMALL, apply_style
+from ilf.plotting import (
+    DEFAULT_PLOT_PERCENTILES,
+    FIG_LARGE,
+    FIG_SMALL,
+    apply_style,
+    robust_limits,
+    validate_percentiles,
+)
 
 from .cases import load_cases
 from .mc import (
@@ -919,6 +926,36 @@ def _placeholder(ax: Any, text: str = "No converged runs") -> None:
     )
 
 
+def _add_note(
+    ax: Any,
+    text: str,
+    *,
+    x: float = 0.98,
+    y: float = 0.03,
+    ha: str = "right",
+    va: str = "bottom",
+) -> None:
+    """Add a small readable note (e.g. clipped-range info) to an axis."""
+    if not text:
+        return
+    ax.text(
+        x,
+        y,
+        text,
+        transform=ax.transAxes,
+        ha=ha,
+        va=va,
+        fontsize=5.8,
+        bbox={
+            "facecolor": "white",
+            "edgecolor": "none",
+            "alpha": 0.78,
+            "pad": 1.0,
+        },
+        zorder=30,
+    )
+
+
 def _hist_with_metric_curves(
     ax: Any,
     fig: Figure,
@@ -927,8 +964,15 @@ def _hist_with_metric_curves(
     *,
     ylabel: str,
     colorbar_label: str = "Counts",
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
+    log_y: bool = False,
 ) -> bool:
-    """Draw a log-gamma hexbin plus median/IQR curves on ``ax``."""
+    """Draw a log-gamma hexbin plus median/IQR curves on ``ax``.
+
+    The y-axis uses robust percentile bounds so extreme runs do not flatten
+    the bulk; clipped counts are annotated on the axes.
+    """
+    lower_pct, upper_pct = validate_percentiles(percentiles)
     gamma_arr = np.asarray(gammas, dtype=float).reshape(-1)
     value_arr = np.asarray(values, dtype=float).reshape(-1)
     mask = (
@@ -936,21 +980,41 @@ def _hist_with_metric_curves(
         & (gamma_arr > 0.0)
         & np.isfinite(value_arr)
     )
+    if log_y:
+        mask &= value_arr > 0.0
     gamma_arr = gamma_arr[mask]
     value_arr = value_arr[mask]
     if gamma_arr.size == 0:
         _placeholder(ax)
         return False
-    log_gamma = np.log10(gamma_arr)
-    hb = ax.hexbin(
-        log_gamma,
+    limits = robust_limits(
         value_arr,
+        lower_pct=lower_pct,
+        upper_pct=upper_pct,
+        log=log_y,
+        include_zero=not log_y,
+    )
+    log_gamma = np.log10(gamma_arr)
+    inside = np.ones(value_arr.shape, dtype=bool)
+    if limits.n_finite:
+        if log_y:
+            inside &= value_arr > 0.0
+        inside &= (value_arr >= limits.lower) & (value_arr <= limits.upper)
+    shown = inside if np.any(inside) else np.ones(value_arr.shape, dtype=bool)
+    hb = ax.hexbin(
+        log_gamma[shown],
+        value_arr[shown],
         gridsize=35,
         cmap="Blues",
         bins="log",
         mincnt=1,
+        yscale="log" if log_y else "linear",
     )
     fig.colorbar(hb, ax=ax, label=colorbar_label)
+    if log_y:
+        ax.set_yscale("log")
+    if limits.n_finite:
+        ax.set_ylim(limits.lower, limits.upper)
     xs, stats = gamma_metric_stats(gamma_arr, value_arr)
     x_plot = np.log10(xs)
     ax.plot(
@@ -987,6 +1051,8 @@ def _hist_with_metric_curves(
     ax.set_xlabel(r"$\log_{10}(\gamma)$")
     ax.set_ylabel(ylabel)
     ax.legend(fontsize=7, loc="best")
+    if limits.n_finite:
+        _add_note(ax, limits.annotation("y"))
     return True
 
 
@@ -1002,11 +1068,19 @@ def build_metric_hist_figure(
     *,
     ylabel: str,
     title: str | None = None,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
+    log_y: bool = True,
 ) -> Figure:
     """Build a log-gamma 2D histogram with median/IQR curves."""
     fig, ax = plt.subplots(1, 1, figsize=FIG_LARGE)
     has_data = _hist_with_metric_curves(
-        ax, fig, gammas, values, ylabel=ylabel
+        ax,
+        fig,
+        gammas,
+        values,
+        ylabel=ylabel,
+        percentiles=percentiles,
+        log_y=log_y,
     )
     if not has_data:
         ax.set_xlabel(r"$\log_{10}(\gamma)$")
@@ -1024,6 +1098,9 @@ def build_ratio_hist_figure(
     gammas: np.ndarray,
     tof_ratio: np.ndarray,
     dv_ratio: np.ndarray,
+    *,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
+    log_y: bool = True,
 ) -> Figure:
     """Build normalized ToF and delta-v ratio histograms with median curves."""
     fig, axes = plt.subplots(1, 2, figsize=FIG_LARGE)
@@ -1038,7 +1115,13 @@ def build_ratio_hist_figure(
     )
     for ax, ratios, ylabel, title in panels:
         has_data = _hist_with_metric_curves(
-            ax, fig, gammas, ratios, ylabel=ylabel
+            ax,
+            fig,
+            gammas,
+            ratios,
+            ylabel=ylabel,
+            percentiles=percentiles,
+            log_y=log_y,
         )
         if has_data:
             ax.axhline(
@@ -1062,8 +1145,12 @@ def build_dv_scatter_figure(
     gammas: np.ndarray,
     tof_h: np.ndarray,
     dv_ms: np.ndarray,
+    *,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
+    log_axes: bool = True,
 ) -> Figure:
     """Build a ToF vs delta-v scatter colored by log10(gamma)."""
+    lower_pct, upper_pct = validate_percentiles(percentiles)
     fig, ax = plt.subplots(1, 1, figsize=FIG_LARGE)
     gamma_arr = np.asarray(gammas, dtype=float).reshape(-1)
     tof_arr = np.asarray(tof_h, dtype=float).reshape(-1)
@@ -1074,26 +1161,68 @@ def build_dv_scatter_figure(
         & np.isfinite(tof_arr)
         & np.isfinite(dv_arr)
     )
+    if log_axes:
+        mask &= (tof_arr > 0.0) & (dv_arr > 0.0)
     gamma_arr = gamma_arr[mask]
     tof_arr = tof_arr[mask]
     dv_arr = dv_arr[mask]
-    if gamma_arr.size == 0:
+    n_total = int(gamma_arr.size)
+    if n_total == 0:
         _placeholder(ax)
     else:
-        scatter = ax.scatter(
+        x_limits = robust_limits(
             tof_arr,
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            log=log_axes,
+            include_zero=not log_axes,
+        )
+        y_limits = robust_limits(
             dv_arr,
-            c=np.log10(gamma_arr),
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            log=log_axes,
+            include_zero=not log_axes,
+        )
+        inside = np.ones(tof_arr.shape, dtype=bool)
+        if x_limits.n_finite:
+            inside &= (tof_arr >= x_limits.lower) & (
+                tof_arr <= x_limits.upper
+            )
+        if y_limits.n_finite:
+            inside &= (dv_arr >= y_limits.lower) & (
+                dv_arr <= y_limits.upper
+            )
+        shown = inside if np.any(inside) else np.ones(tof_arr.shape, dtype=bool)
+        scatter = ax.scatter(
+            tof_arr[shown],
+            dv_arr[shown],
+            c=np.log10(gamma_arr[shown]),
             cmap="viridis",
             s=7,
             alpha=0.55,
             linewidths=0,
         )
         fig.colorbar(scatter, ax=ax, label=r"$\log_{10}(\gamma)$")
+        if log_axes:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        if x_limits.n_finite:
+            ax.set_xlim(x_limits.lower, x_limits.upper)
+        if y_limits.n_finite:
+            ax.set_ylim(y_limits.lower, y_limits.upper)
+        if x_limits.n_finite and y_limits.n_finite:
+            clipped = int(n_total - np.sum(inside))
+            _add_note(
+                ax,
+                f"x {x_limits.annotation('x')}\n"
+                f"y {y_limits.annotation('y')}\n"
+                f"shown {int(np.sum(inside))}/{n_total} ({clipped} clipped)",
+            )
     ax.set_xlabel("Total ToF (h)")
     ax.set_ylabel(r"Total $\Delta v$ (m/s)")
     ax.set_title(
-        f"{_display_name(law)}: converged runs (N={gamma_arr.size})"
+        f"{_display_name(law)}: converged runs (N={n_total})"
     )
     return fig
 
@@ -1143,20 +1272,26 @@ def build_success_figure(
         )
         ax.set_ylim(-0.05, 1.25)
         ax.set_yticks([0.0, 0.25, 0.5, 0.75, 1.0])
-        for x_value, rate_value, n_converged, n_total in points:
+        for gamma_value, rate_value, n_converged, n_total in points:
             ax.annotate(
                 f"{n_converged}/{n_total}",
-                xy=(x_value, rate_value),
+                xy=(np.log10(gamma_value), rate_value),
                 xytext=(0, 4),
                 textcoords="offset points",
                 ha="center",
                 va="bottom",
                 rotation=90,
-                fontsize=5,
+                fontsize=5.5,
             )
     ax.set_xlabel(r"$\log_{10}(\gamma)$")
     ax.set_ylabel("Success rate (converged / all)")
-    ax.set_title(f"{_display_name(law)}: success rate vs gamma")
+    title = f"{_display_name(law)}: success rate vs gamma"
+    if points:
+        total_converged = sum(item[2] for item in points)
+        total_runs = sum(item[3] for item in points)
+        if total_runs > 0:
+            title += f" (overall {100.0 * total_converged / total_runs:.2f}%)"
+    ax.set_title(title)
     return fig
 
 
@@ -1166,6 +1301,7 @@ def generate_gamma_plots(
     output_dir: str | Path,
     *,
     laws: str | Sequence[str] | None = None,
+    plot_percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> list[Path]:
     """
     Generate per-law gamma sweep PDFs into ``output_dir``.
@@ -1173,8 +1309,10 @@ def generate_gamma_plots(
     Each law receives five single-figure PDFs (log-gamma ToF and delta-v 2D
     histograms with median/IQR curves, normalized ratio histograms, a ToF vs
     delta-v scatter colored by log10(gamma), and a success-rate curve) plus a
-    combined multi-page PDF. All figures use standard ILF sizes, the Agg
-    backend, 300 dpi, and tight bounding boxes.
+    combined multi-page PDF. Metric panels use robust percentile y-bounds
+    configured by ``plot_percentiles`` (default 0.5-99.5) with clipped counts
+    annotated, without changing computed summary statistics. All figures use
+    standard ILF sizes, the Agg backend, 300 dpi, and tight bounding boxes.
 
     Parameters
     ----------
@@ -1186,12 +1324,15 @@ def generate_gamma_plots(
         Destination directory for PDFs.
     laws : str, sequence of str, or None, optional
         Restrict plots to these laws; ``None`` plots every law present.
+    plot_percentiles : tuple of float, optional
+        Percentile pair for robust plot bounds (default 0.5-99.5).
 
     Returns
     -------
     list[Path]
         Paths of all written PDFs.
     """
+    percentiles = validate_percentiles(plot_percentiles)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     if table.n == 0:
@@ -1227,6 +1368,7 @@ def generate_gamma_plots(
                         f"{_display_name(law_key)}: total ToF vs gamma "
                         f"(converged, N={np.isfinite(tof_h).sum()})"
                     ),
+                    percentiles=percentiles,
                 ),
             ),
             (
@@ -1240,6 +1382,7 @@ def generate_gamma_plots(
                         f"{_display_name(law_key)}: total delta-v vs gamma "
                         f"(converged, N={np.isfinite(dv_ms).sum()})"
                     ),
+                    percentiles=percentiles,
                 ),
             ),
             (
@@ -1249,12 +1392,17 @@ def generate_gamma_plots(
                     table.numeric("gamma")[converged],
                     ratios.tof_ratio[converged],
                     ratios.dv_ratio[converged],
+                    percentiles=percentiles,
                 ),
             ),
             (
                 f"gamma_{law_key}_dv_tof_scatter.pdf",
                 build_dv_scatter_figure(
-                    law_key, gammas, tof_h, dv_ms
+                    law_key,
+                    gammas,
+                    tof_h,
+                    dv_ms,
+                    percentiles=percentiles,
                 ),
             ),
             (
@@ -1476,6 +1624,7 @@ def postprocess_gamma_sweep(
     max_steps: int | None = None,
     conv_tol: float | None = None,
     make_plots: bool = True,
+    plot_percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
 ) -> GammaPostprocessResult:
     """
     Aggregate sweep outputs and generate summary tables and plots.
@@ -1541,7 +1690,13 @@ def postprocess_gamma_sweep(
     summary_txt_path = output_path / SUMMARY_TXT_FILENAME
     summary_txt_path.write_text(summary_text, encoding="utf-8")
     plot_paths = (
-        generate_gamma_plots(table, summary_rows, output_path, laws=law_list)
+        generate_gamma_plots(
+            table,
+            summary_rows,
+            output_path,
+            laws=law_list,
+            plot_percentiles=plot_percentiles,
+        )
         if make_plots
         else []
     )

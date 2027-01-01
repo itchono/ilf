@@ -396,6 +396,66 @@ def test_wide_postprocess_writes_headless_pdfs_and_tables(
     assert not (out_dir / "mc_est.pdf").exists()
 
 
+def test_wide_plots_use_robust_limits_and_annotate_clipping(
+    tmp_path, monkeypatch
+):
+    from matplotlib import pyplot as plt
+
+    rows = [
+        _success_row(
+            case_id,
+            "iccm",
+            200.0,
+            total_dv=1000.0 + 10.0 * case_id,
+            total_tof=(5.0 + 0.01 * case_id) * 3600.0,
+            initial_clf=0.5 + 0.001 * case_id,
+            final_rp=6900e3,
+        )
+        for case_id in range(1, 201)
+    ]
+    rows.append(
+        _success_row(
+            999,
+            "iccm",
+            200.0,
+            total_dv=2e6,
+            total_tof=1e8 * 3600.0,
+            initial_clf=0.5,
+            final_rp=6900e3,
+        )
+    )
+    path = _write_wide_csv(tmp_path / "wide_outlier.csv", rows)
+    table = postprocess_lib.load_wide_runs(path)
+    captured: dict[str, Any] = {}
+
+    def fake_save(fig: Any, pdf_path: Path) -> Path:
+        captured[Path(pdf_path).name] = fig
+        return Path(pdf_path)
+
+    monkeypatch.setattr(postprocess_lib, "_save_fig", fake_save)
+
+    postprocess_lib._plot_dv_tof_distributions(
+        table, ["iccm"], tmp_path / "dist.pdf"
+    )
+    fig = captured["dist.pdf"]
+    # The 2e6 m/s and 1e8 h outliers must not set the histogram bounds.
+    assert fig.axes[0].get_xlim()[1] < 1e5
+    assert fig.axes[1].get_xlim()[1] < 1e4
+    notes = [text.get_text() for ax in fig.axes for text in ax.texts]
+    assert any("p0.5-p99.5" in note for note in notes)
+    assert any("clipped" in note for note in notes)
+    plt.close(fig)
+
+    captured.clear()
+    postprocess_lib._plot_dv_tof_ecdf(
+        table, ["iccm"], tmp_path / "ecdf.pdf"
+    )
+    fig = captured["ecdf.pdf"]
+    assert fig.axes[0].get_xlim()[1] < 1e5
+    assert fig.axes[1].get_xlim()[1] < 1e4
+    plt.close(fig)
+
+
 def test_problem_case_detailed_plot_pdf(tmp_path):
     cart = np.asarray(keplerian_to_cartesian(CH_BASE, MU_EARTH), dtype=float)
     sequence = ImpulseSequence(
@@ -592,6 +652,16 @@ def test_parse_args_and_input_path_compatibility(postprocess_module):
     assert defaults.huge_tof_h == pytest.approx(500.0)
     assert defaults.problem_max_steps == 50
     assert defaults.problem_conv_tol == pytest.approx(1e-6)
+    assert defaults.plot_percentiles == pytest.approx((0.5, 99.5))
+    custom = postprocess_module.parse_args(
+        ["runs.csv", "--plot-percentiles", "1,99"]
+    )
+    assert custom.plot_percentiles == pytest.approx((1.0, 99.0))
+    for bad_percentiles in ("99,1", "abc", "1"):
+        with pytest.raises(SystemExit):
+            postprocess_module.parse_args(
+                ["runs.csv", "--plot-percentiles", bad_percentiles]
+            )
 
     with pytest.raises(SystemExit):
         postprocess_module.parse_args(["runs.csv", "--max-problem-cases", "-1"])

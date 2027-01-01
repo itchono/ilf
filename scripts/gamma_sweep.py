@@ -19,6 +19,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+from ilf.plotting import DEFAULT_PLOT_PERCENTILES, parse_percentiles
 from ilf.studies import gamma_sweep as _gamma_sweep
 from ilf.studies.gamma_sweep import (
     DEFAULT_CASES_PATH,
@@ -43,6 +44,14 @@ def _law_choice(value: str) -> str:
             f"invalid law {value!r}; choose from {', '.join(LAW_CHOICES)}"
         )
     return key
+
+
+def _percentiles_arg(value: str) -> tuple[float, float]:
+    """Parse a ``lower,upper`` percentile pair for argparse."""
+    try:
+        return parse_percentiles(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -134,6 +143,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "existing per-law CSVs in --output-dir."
         ),
     )
+    parser.add_argument(
+        "--plot-percentiles",
+        type=_percentiles_arg,
+        default=DEFAULT_PLOT_PERCENTILES,
+        metavar="LOWER,UPPER",
+        help=(
+            "Percentile bounds for robust plot axis limits (default: "
+            f"{DEFAULT_PLOT_PERCENTILES[0]:g},"
+            f"{DEFAULT_PLOT_PERCENTILES[1]:g})."
+        ),
+    )
     args = parser.parse_args(raw_argv)
 
     def _provided(option: str) -> bool:
@@ -213,6 +233,7 @@ def main(
         max_steps=summary_max_steps,
         conv_tol=summary_conv_tol,
         make_plots=True,
+        plot_percentiles=args.plot_percentiles,
     )
     print(result.summary_text, end="")
     print(f"Wrote {result.summary_csv_path}")

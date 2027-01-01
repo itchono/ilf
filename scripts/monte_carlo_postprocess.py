@@ -19,11 +19,20 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+from ilf.plotting import DEFAULT_PLOT_PERCENTILES, parse_percentiles
 from ilf.studies import postprocess as _postprocess
 
 LEGACY_COLUMNS = _postprocess.LEGACY_COLUMNS
 EXTENDED_COLUMNS = _postprocess.EXTENDED_COLUMNS
 REQUIRED_COLUMNS = _postprocess.REQUIRED_COLUMNS
+
+
+def _percentiles_arg(value: str) -> tuple[float, float]:
+    """Parse a ``lower,upper`` percentile pair for argparse."""
+    try:
+        return parse_percentiles(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def column_indices(columns: list[str]) -> dict[str, int]:
@@ -146,6 +155,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=1e-6,
         help="conv_tol for detailed problem-case reruns (default: 1e-6).",
     )
+    parser.add_argument(
+        "--plot-percentiles",
+        type=_percentiles_arg,
+        default=DEFAULT_PLOT_PERCENTILES,
+        metavar="LOWER,UPPER",
+        help=(
+            "Percentile bounds for robust plot axis limits (default: "
+            f"{DEFAULT_PLOT_PERCENTILES[0]:g},"
+            f"{DEFAULT_PLOT_PERCENTILES[1]:g})."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.input is not None and args.input_option is not None:
@@ -224,6 +244,7 @@ def main(argv: Sequence[str] | None = None) -> Any:
         max_problem_cases=args.max_problem_cases,
         problem_max_steps=args.problem_max_steps,
         problem_conv_tol=args.problem_conv_tol,
+        plot_percentiles=args.plot_percentiles,
     )
     print(result.summary_text, end="")
     print(f"Wrote {result.summary_csv_path}")

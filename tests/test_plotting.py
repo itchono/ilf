@@ -15,11 +15,14 @@ from ilf.plotting import (
     FIG_LARGE,
     FIG_SMALL,
     finish_figure,
+    parse_percentiles,
     plot_clf,
     plot_control_history,
     plot_elements,
     plot_impulse_stem,
     plot_trajectory_3d,
+    robust_limits,
+    validate_percentiles,
 )
 from ilf.sequence import ImpulseSequence
 from ilf.trajectory import Trajectory
@@ -284,6 +287,11 @@ def test_plot_trajectory_3d_earth_and_impulses(tmp_path):
     ax = fig.axes[0]
     assert ax.name == "3d"
     assert ax.get_title() == "3D orbit"
+    # Decluttered 3D view hides axes/ticks/labels but keeps the plot content.
+    assert ax.axison is False
+    assert ax.get_xlabel() == ""
+    assert ax.get_ylabel() == ""
+    assert ax.get_zlabel() == ""
     # Earth surface, trajectory collection, impulse scatter.
     assert len(ax.collections) >= 3
     labels = [text.get_text() for text in ax.get_legend().get_texts()]
@@ -336,6 +344,81 @@ def test_impulse_sequence_plot_trajectory_saves_immediately(tmp_path, monkeypatc
     assert show_calls == [True]
     assert plt.fignum_exists(fig_legacy.number)
     plt.close(fig_legacy)
+
+
+def test_robust_limits_percentiles_padding_log_and_clipping():
+    values = np.concatenate([np.linspace(0.0, 100.0, 1000), [1e6]])
+    limits = robust_limits(
+        values, lower_pct=1.0, upper_pct=99.0, pad=0.0
+    )
+    q_lo, q_hi = np.percentile(values, [1.0, 99.0])
+    assert limits.lower == pytest.approx(q_lo)
+    assert limits.upper == pytest.approx(q_hi)
+    assert limits.n_finite == values.size
+    assert limits.n_clipped_low == int(np.sum(values < limits.lower))
+    assert limits.n_clipped_high == int(np.sum(values > limits.upper))
+    assert limits.n_clipped_high >= 1
+    assert "p1-p99" in limits.annotation("y")
+    assert "clipped" in limits.annotation("y")
+
+    padded = robust_limits(
+        values, lower_pct=1.0, upper_pct=99.0, pad=0.1
+    )
+    assert padded.lower < limits.lower
+    assert padded.upper > limits.upper
+
+    zeroed = robust_limits(
+        np.array([10.0, 20.0, 30.0]),
+        lower_pct=0.0,
+        upper_pct=100.0,
+        pad=0.0,
+        include_zero=True,
+    )
+    assert zeroed.lower == 0.0
+    assert zeroed.upper == pytest.approx(30.0)
+
+    # Log-space limits stay positive and ignore/count non-positive values.
+    positive = np.geomspace(1e-3, 1e3, 500)
+    log_limits = robust_limits(
+        np.concatenate([positive, [0.0, -1.0]]),
+        lower_pct=1.0,
+        upper_pct=99.0,
+        pad=0.0,
+        log=True,
+    )
+    expected_lo = np.exp(np.percentile(np.log(positive), 1.0))
+    expected_hi = np.exp(np.percentile(np.log(positive), 99.0))
+    assert log_limits.lower == pytest.approx(expected_lo)
+    assert log_limits.upper == pytest.approx(expected_hi)
+    assert log_limits.lower > 0.0
+    assert log_limits.n_clipped_low >= 2
+    with pytest.raises(ValueError, match="include_zero"):
+        robust_limits(positive, log=True, include_zero=True)
+
+    # Degenerate, empty, and all-non-finite input fall back safely.
+    constant = robust_limits([5.0, 5.0, 5.0])
+    assert constant.lower < 5.0 < constant.upper
+    assert not constant.used_fallback
+    empty = robust_limits([np.nan, np.inf])
+    assert empty.n_finite == 0
+    assert empty.used_fallback
+    assert (empty.lower, empty.upper) == (0.0, 1.0)
+    assert "no finite data" in empty.annotation("y")
+    empty_log = robust_limits([0.0, -2.0], log=True)
+    assert empty_log.used_fallback and empty_log.lower > 0.0
+
+    for bad in ((150.0, 200.0), (-1.0, 50.0), (50.0, 50.0), (0.0, 101.0)):
+        with pytest.raises(ValueError, match="percentiles"):
+            robust_limits(values, lower_pct=bad[0], upper_pct=bad[1])
+
+
+def test_parse_and_validate_percentiles():
+    assert validate_percentiles((0.5, 99.5)) == (0.5, 99.5)
+    assert parse_percentiles("1, 99") == (1.0, 99.0)
+    assert parse_percentiles("0.5 99.5") == (0.5, 99.5)
+    for bad in ("1", "1,99,100", "a,b", "99,1", "-1,50", "nan,99"):
+        with pytest.raises(ValueError):
+            parse_percentiles(bad)
 
 
 def test_plot_effectivity_scan_saves_headlessly(tmp_path, monkeypatch):

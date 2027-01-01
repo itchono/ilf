@@ -7,6 +7,9 @@ default. Helpers accept SI inputs (seconds, metres, metres per second) and
 display conventional units (hours, kilometres, degrees).
 """
 
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,8 +26,220 @@ if TYPE_CHECKING:
 
 FIG_SMALL = (3.5, 2.5)
 FIG_LARGE = (7.0, 5.0)
+DEFAULT_PLOT_PERCENTILES = (0.5, 99.5)
 
 _STYLE_PATH = Path(__file__).with_name("plotstyle.mplstyle")
+
+
+@dataclass(frozen=True)
+class RobustLimits:
+    """Robust axis limits derived from finite-value percentiles.
+
+    Attributes
+    ----------
+    lower, upper : float
+        Padded view limits suitable for a Matplotlib axis.
+    lower_pct, upper_pct : float
+        Percentiles used to derive the raw limits.
+    n_finite : int
+        Number of finite (and positive, when ``log=True``) values used.
+    n_clipped_low, n_clipped_high : int
+        Finite values outside ``[lower, upper]``.
+    log : bool
+        Whether limits were computed in log space.
+    used_fallback : bool
+        True when no usable finite data existed and fallback limits were
+        returned.
+    """
+
+    lower: float
+    upper: float
+    lower_pct: float
+    upper_pct: float
+    n_finite: int
+    n_clipped_low: int
+    n_clipped_high: int
+    log: bool = False
+    used_fallback: bool = False
+
+    @property
+    def n_clipped(self) -> int:
+        """Total number of finite values outside the robust limits."""
+        return int(self.n_clipped_low + self.n_clipped_high)
+
+    def annotation(self, axis: str = "") -> str:
+        """Return a compact note describing the limits and clipped counts."""
+        prefix = f"{axis} " if axis else ""
+        if self.n_finite == 0 and self.used_fallback:
+            return f"{prefix}no finite data"
+        text = f"{prefix}p{self.lower_pct:g}-p{self.upper_pct:g}"
+        if self.n_clipped:
+            text += (
+                f" (clipped {self.n_clipped_low} low, "
+                f"{self.n_clipped_high} high)"
+            )
+        return text
+
+
+def validate_percentiles(
+    percentiles: Sequence[float],
+) -> tuple[float, float]:
+    """Validate and return a ``(lower_pct, upper_pct)`` pair."""
+    try:
+        lower, upper = (float(value) for value in percentiles)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "plot percentiles must be a pair of numbers (lower, upper)"
+        ) from exc
+    if not (math.isfinite(lower) and math.isfinite(upper)):
+        raise ValueError("plot percentiles must be finite")
+    if not (0.0 <= lower < upper <= 100.0):
+        raise ValueError(
+            "plot percentiles must satisfy 0 <= lower < upper <= 100"
+        )
+    return lower, upper
+
+
+def parse_percentiles(text: str) -> tuple[float, float]:
+    """Parse a ``"lower,upper"`` plot-percentile CLI string."""
+    tokens = [
+        token for token in str(text).replace(" ", ",").split(",") if token
+    ]
+    if len(tokens) != 2:
+        raise ValueError(
+            "plot percentiles must be given as 'lower,upper', e.g. '0.5,99.5'"
+        )
+    try:
+        values = (float(tokens[0]), float(tokens[1]))
+    except ValueError as exc:
+        raise ValueError(f"invalid plot percentiles: {text!r}") from exc
+    return validate_percentiles(values)
+
+
+def robust_limits(
+    values: Any,
+    *,
+    lower_pct: float = DEFAULT_PLOT_PERCENTILES[0],
+    upper_pct: float = DEFAULT_PLOT_PERCENTILES[1],
+    pad: float = 0.05,
+    log: bool = False,
+    include_zero: bool = False,
+    fallback: tuple[float, float] | None = None,
+) -> RobustLimits:
+    """
+    Compute padded percentile-based axis limits robust to outliers.
+
+    Parameters
+    ----------
+    values : array-like
+        Data values; non-finite entries are ignored.
+    lower_pct, upper_pct : float, optional
+        Percentiles used for the raw lower/upper bounds. Must satisfy
+        ``0 <= lower_pct < upper_pct <= 100``. Defaults are 0.5 and 99.5.
+    pad : float, optional
+        Fraction of the percentile span added on each side. In log mode the
+        padding is applied in log space (multiplicative on the data).
+    log : bool, optional
+        Compute percentiles in log space so limits are positive; non-positive
+        values are ignored for quantiles and counted as clipped below.
+    include_zero : bool, optional
+        If True, expand the returned linear range to include zero. Cannot be
+        combined with ``log=True``.
+    fallback : tuple of float, optional
+        Limits used when no usable finite values exist. Defaults to
+        ``(0.0, 1.0)`` for linear data and ``(1e-3, 1.0)`` for log data.
+
+    Returns
+    -------
+    RobustLimits
+        Limits and clipped-count metadata.
+    """
+    lower_pct, upper_pct = validate_percentiles((lower_pct, upper_pct))
+    if not math.isfinite(pad) or pad < 0.0:
+        raise ValueError("pad must be finite and >= 0")
+    if log and include_zero:
+        raise ValueError("include_zero is incompatible with log limits")
+    if fallback is None:
+        fallback = (1e-3, 1.0) if log else (0.0, 1.0)
+    fb_lo, fb_hi = float(fallback[0]), float(fallback[1])
+    if not (
+        math.isfinite(fb_lo)
+        and math.isfinite(fb_hi)
+        and fb_hi > fb_lo
+        and (not log or fb_lo > 0.0)
+    ):
+        raise ValueError("fallback limits must be finite with upper > lower")
+
+    raw = np.asarray(values, dtype=float).reshape(-1)
+    finite = raw[np.isfinite(raw)]
+    usable = finite[finite > 0.0] if log else finite
+    if usable.size == 0:
+        return RobustLimits(
+            lower=fb_lo,
+            upper=fb_hi,
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            n_finite=0,
+            n_clipped_low=0,
+            n_clipped_high=0,
+            log=log,
+            used_fallback=True,
+        )
+
+    if log:
+        log_values = np.log(usable)
+        q_lo, q_hi = np.percentile(log_values, [lower_pct, upper_pct])
+        span = float(q_hi - q_lo)
+        if span > 0.0:
+            lower = float(np.exp(q_lo - pad * span))
+            upper = float(np.exp(q_hi + pad * span))
+        else:
+            half = max(pad, 0.05)
+            lower = float(np.exp(q_lo - half))
+            upper = float(np.exp(q_hi + half))
+    else:
+        q_lo, q_hi = np.percentile(usable, [lower_pct, upper_pct])
+        span = float(q_hi - q_lo)
+        if span > 0.0:
+            lower = float(q_lo - pad * span)
+            upper = float(q_hi + pad * span)
+        else:
+            half = max(abs(float(q_hi)) * 0.05, 1e-9)
+            lower = float(q_lo - half)
+            upper = float(q_hi + half)
+        if include_zero:
+            lower = min(lower, 0.0)
+            upper = max(upper, 0.0)
+
+    if not (
+        math.isfinite(lower)
+        and math.isfinite(upper)
+        and upper > lower
+        and (not log or lower > 0.0)
+    ):
+        return RobustLimits(
+            lower=fb_lo,
+            upper=fb_hi,
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            n_finite=int(usable.size),
+            n_clipped_low=0,
+            n_clipped_high=0,
+            log=log,
+            used_fallback=True,
+        )
+
+    return RobustLimits(
+        lower=lower,
+        upper=upper,
+        lower_pct=lower_pct,
+        upper_pct=upper_pct,
+        n_finite=int(usable.size),
+        n_clipped_low=int(np.sum(finite < lower)),
+        n_clipped_high=int(np.sum(finite > upper)),
+        log=log,
+        used_fallback=False,
+    )
 
 
 def apply_style() -> None:
@@ -550,10 +765,10 @@ def plot_trajectory_3d(
                 zorder=20,
             )
 
-    ax.set_xlabel("X (m)")
-    ax.set_ylabel("Y (m)")
-    ax.set_zlabel("Z (m)")
+    # Declutter the 3D view: keep trajectory, Earth, impulses, and colorbar
+    # while hiding axes, ticks, labels, panes, and grid lines.
     ax.axes.set_aspect("equal")
+    ax.set_axis_off()
 
     normal_vec = np.cross(positions[0], velocities[0])
     normal_norm = np.linalg.norm(normal_vec)
@@ -670,13 +885,18 @@ def plot_control_history(
 
 
 __all__ = [
+    "DEFAULT_PLOT_PERCENTILES",
     "FIG_LARGE",
     "FIG_SMALL",
+    "RobustLimits",
     "apply_style",
     "finish_figure",
+    "parse_percentiles",
     "plot_clf",
     "plot_control_history",
     "plot_elements",
     "plot_impulse_stem",
     "plot_trajectory_3d",
+    "robust_limits",
+    "validate_percentiles",
 ]
