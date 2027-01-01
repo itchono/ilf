@@ -2,7 +2,8 @@
 
 Converts the paper's Keplerian demonstration states to modified equinoctial
 elements, runs ``IQLaw`` on them, prints concise metrics, and saves a LaTeX
-impulse table plus a headless trajectory PDF.
+impulse table plus headless trajectory, orbital-element, and impulse-stem
+PDFs.
 """
 
 import argparse
@@ -18,7 +19,9 @@ import numpy as np
 
 from ilf.converters import keplerian_to_mee
 from ilf.guidance import IQLaw
+from ilf.plotting import plot_elements, plot_impulse_stem
 from ilf.sim import propagate_discrete_guidance
+from ilf.trajectory import Trajectory
 
 KEP0 = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
 KEPT = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
@@ -29,7 +32,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run the impulsive Q-law (IQLaw) demo on the paper test case and "
-            "save a LaTeX table and trajectory PDF."
+            "save a LaTeX table plus trajectory, element, and impulse PDFs."
         )
     )
     parser.add_argument(
@@ -112,9 +115,33 @@ def main(argv: list[str] | None = None) -> None:
 
     if n_impulses > 0:
         t = np.linspace(0.0, total_tof, 500)
+        trajectory = impulses.to_trajectory(t)
         save_path = args.output_dir / "iqlaw_trajectory.pdf"
         impulses.plot_trajectory(t, save_path=str(save_path), show=False)
         print(f"Wrote {save_path}")
+
+        target_trajectory = Trajectory(
+            times=t,
+            states=np.tile(np.asarray(meet, dtype=float), (t.size, 1)),
+            state_type="mee",
+        )
+        elements_path = args.output_dir / "iqlaw_elements.pdf"
+        plot_elements(
+            trajectory,
+            state_type="mee",
+            target=target_trajectory,
+            title=f"IQLaw: MEE elements (gamma={args.gamma:g})",
+            save_path=elements_path,
+        )
+        print(f"Wrote {elements_path}")
+
+        impulses_path = args.output_dir / "iqlaw_impulses.pdf"
+        plot_impulse_stem(
+            impulses,
+            title=f"IQLaw: impulses (gamma={args.gamma:g})",
+            save_path=impulses_path,
+        )
+        print(f"Wrote {impulses_path}")
 
 
 if __name__ == "__main__":

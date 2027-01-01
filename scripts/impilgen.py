@@ -1,8 +1,8 @@
 """Impulsive Ilgen (MEE) demo on the paper test case.
 
 Converts the paper's Keplerian demonstration states to modified equinoctial
-elements, runs ``ImpIlgen`` on them, prints concise metrics, and saves a
-headless trajectory PDF.
+elements, runs ``ImpIlgen`` on them, prints concise metrics, and saves
+headless trajectory, orbital-element, and impulse-stem PDFs.
 """
 
 import argparse
@@ -17,7 +17,9 @@ import numpy as np
 
 from ilf.converters import keplerian_to_mee
 from ilf.guidance import ImpIlgen
+from ilf.plotting import plot_elements, plot_impulse_stem
 from ilf.sim import propagate_discrete_guidance
+from ilf.trajectory import Trajectory
 
 KEP0 = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
 KEPT = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
@@ -28,7 +30,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run the impulsive Ilgen (MEE) demo on the paper test case and "
-            "save a trajectory PDF."
+            "save trajectory, element, and impulse PDFs."
         )
     )
     parser.add_argument(
@@ -102,9 +104,33 @@ def main(argv: list[str] | None = None) -> None:
 
     if n_impulses > 0:
         t = np.linspace(0.0, total_tof, 500)
+        trajectory = impulses.to_trajectory(t)
         save_path = args.output_dir / "impilgen_trajectory.pdf"
         impulses.plot_trajectory(t, save_path=str(save_path), show=False)
         print(f"Wrote {save_path}")
+
+        target_trajectory = Trajectory(
+            times=t,
+            states=np.tile(np.asarray(meet, dtype=float), (t.size, 1)),
+            state_type="mee",
+        )
+        elements_path = args.output_dir / "impilgen_elements.pdf"
+        plot_elements(
+            trajectory,
+            state_type="mee",
+            target=target_trajectory,
+            title=f"ImpIlgen: MEE elements (gamma={args.gamma:g})",
+            save_path=elements_path,
+        )
+        print(f"Wrote {elements_path}")
+
+        impulses_path = args.output_dir / "impilgen_impulses.pdf"
+        plot_impulse_stem(
+            impulses,
+            title=f"ImpIlgen: impulses (gamma={args.gamma:g})",
+            save_path=impulses_path,
+        )
+        print(f"Wrote {impulses_path}")
 
 
 if __name__ == "__main__":
