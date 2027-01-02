@@ -55,28 +55,20 @@ from ilf.plotting import (
     plot_impulse_stem,
     plot_trajectory_3d,
 )
-from ilf.rendezvous import evaluate_j2_terminal_rendezvous
+from ilf.rendezvous import (
+    J2_RENDEZVOUS_CASES,
+    evaluate_j2_terminal_rendezvous,
+)
 from ilf.sim import propagate_discrete_guidance_rendezvous_j2
 from ilf.trajectory import Trajectory
 
 # Dimensionful Keplerian test cases [a(m), e, i(rad), raan(rad), argp(rad), nu(rad)].
 CASES: dict[str, dict[str, np.ndarray]] = {
-    "paper": {
-        "chaser": np.array(
-            [7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923]
-        ),
-        "target": np.array(
-            [6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687]
-        ),
-    },
-    "strong50": {
-        "chaser": np.array([7200e3, 0.02, 0.855211333, 0.9, 0.5, 5.0]),
-        "target": np.array([7000e3, 0.01, 0.872664626, 0.6, 1.2, 1.5]),
-    },
-    "high70": {
-        "chaser": np.array([7800e3, 0.03, 1.221730476, 2.0, 0.4, 3.0]),
-        "target": np.array([7600e3, 0.04, 1.195550538, 2.3, 1.1, 0.8]),
-    },
+    name: {
+        "chaser": np.array(spec["chaser"], dtype=float, copy=True),
+        "target": np.array(spec["target"], dtype=float, copy=True),
+    }
+    for name, spec in J2_RENDEZVOUS_CASES.items()
 }
 
 MODE_NAMES = ("traditional", "hybrid", "direct")

@@ -65,8 +65,59 @@ from .trajectory import DiscreteResult
 KEP0_CHASER = np.array([7164040.5518, 0.0019, 1.5079, 2.8765, 0.8909, 5.3923])
 KEP0_TARGET = np.array([6989199.3166, 0.0030, 1.5081, 2.6417, 2.1655, 1.8687])
 
+# Named dimensional Keplerian case presets [a(m), e, i(rad), raan(rad),
+# argp(rad), nu(rad)] shared by the J2 fixed-target and J2 rendezvous study
+# scripts. All cases keep periapsis safely above 6878 km.
+J2_RENDEZVOUS_CASES: dict[str, dict[str, np.ndarray]] = {
+    "paper": {
+        "chaser": KEP0_CHASER,
+        "target": KEP0_TARGET,
+    },
+    "strong50": {
+        "chaser": np.array([7200e3, 0.02, 0.855211333, 0.9, 0.5, 5.0]),
+        "target": np.array([7000e3, 0.01, 0.872664626, 0.6, 1.2, 1.5]),
+    },
+    "high70": {
+        "chaser": np.array([7800e3, 0.03, 1.221730476, 2.0, 0.4, 3.0]),
+        "target": np.array([7600e3, 0.04, 1.195550538, 2.3, 1.1, 0.8]),
+    },
+}
+
 _DEFAULT_CHASER = tuple(float(value) for value in KEP0_CHASER)
 _DEFAULT_TARGET = tuple(float(value) for value in KEP0_TARGET)
+
+
+def get_j2_rendezvous_case(name: str) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Return copied dimensional Keplerian chaser and target states for a case.
+
+    Parameters
+    ----------
+    name : {"paper", "strong50", "high70"}
+        Named case preset from :data:`J2_RENDEZVOUS_CASES`.
+
+    Returns
+    -------
+    chaser, target : numpy.ndarray
+        Dimensional Keplerian states ``[a(m), e, i(rad), raan(rad),
+        argp(rad), nu(rad)]``, copied so callers may mutate them safely.
+
+    Raises
+    ------
+    ValueError
+        If ``name`` is not a known preset.
+    """
+    try:
+        spec = J2_RENDEZVOUS_CASES[name]
+    except KeyError as exc:
+        raise ValueError(
+            f"Unknown J2 rendezvous case {name!r}; expected one of "
+            f"{tuple(J2_RENDEZVOUS_CASES)}."
+        ) from exc
+    return (
+        np.array(spec["chaser"], dtype=float, copy=True),
+        np.array(spec["target"], dtype=float, copy=True),
+    )
 
 
 @dataclass(frozen=True)
@@ -1223,6 +1274,7 @@ def evaluate_j2_terminal_rendezvous(
 
 
 __all__ = [
+    "J2_RENDEZVOUS_CASES",
     "KEP0_CHASER",
     "KEP0_TARGET",
     "J2TerminalEvaluation",
@@ -1230,6 +1282,7 @@ __all__ = [
     "RendezvousResult",
     "assemble_stage",
     "evaluate_j2_terminal_rendezvous",
+    "get_j2_rendezvous_case",
     "plan_lambert_rendezvous_secular_j2",
     "plan_terminal_stage",
     "predict_target_state_secular_j2",
