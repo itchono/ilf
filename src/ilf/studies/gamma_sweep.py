@@ -29,6 +29,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import colorcet
 import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
@@ -39,6 +40,7 @@ from ilf.plotting import (
     FIG_LARGE,
     FIG_SMALL,
     apply_style,
+    finish_figure,
     robust_limits,
     validate_percentiles,
 )
@@ -72,6 +74,20 @@ LAW_DISPLAY_NAMES = {
     "iccm": "ICCM",
     "iqlaw": "IQLaw",
     "impilgen": "ImpIlgen",
+}
+# Paper-facing labels and explicit colors for the E3 gamma figures. Explicit
+# colors are required because the ILF plot style maps the default cycle to
+# black.
+PAPER_LAW_ORDER = ("iccm", "iqlaw", "impilgen")
+PAPER_LAW_LABELS = {
+    "iccm": "IMCCM",
+    "iqlaw": "IQ-law",
+    "impilgen": "IM-Ilgen",
+}
+PAPER_LAW_COLORS = {
+    "iccm": "tab:blue",
+    "iqlaw": "tab:orange",
+    "impilgen": "tab:green",
 }
 METADATA_FILENAME = "metadata.json"
 SUMMARY_CSV_FILENAME = "summary.csv"
@@ -619,6 +635,68 @@ def write_summary_csv(
                 ]
             )
     return path
+
+
+def load_summary_csv(path: str | Path) -> list[dict[str, Any]]:
+    """
+    Load per-``(law, gamma)`` summary rows written by ``write_summary_csv``.
+
+    Parameters
+    ----------
+    path : str or Path
+        Path to a ``summary.csv`` file.
+
+    Returns
+    -------
+    list of dict
+        Rows with normalized lower-case ``law`` and numeric values for every
+        other column; blank or unparseable entries become ``nan`` or text.
+
+    Raises
+    ------
+    ValueError
+        If the file has no header or lacks required summary columns.
+    """
+    path = Path(path)
+    required = {
+        "law",
+        "gamma",
+        "conv_total_tof_median_h",
+        "conv_total_tof_q25_h",
+        "conv_total_tof_q75_h",
+        "conv_total_dv_median_ms",
+        "conv_total_dv_q25_ms",
+        "conv_total_dv_q75_ms",
+    }
+    rows: list[dict[str, Any]] = []
+    with path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError(f"empty summary CSV: {path}")
+        missing = sorted(required - set(reader.fieldnames))
+        if missing:
+            raise ValueError(
+                f"summary CSV {path} is missing columns: {missing}"
+            )
+        for raw in reader:
+            if not raw:
+                continue
+            row: dict[str, Any] = {
+                "law": str(raw.get("law", "")).strip().lower()
+            }
+            for column, token in raw.items():
+                if column == "law" or token is None:
+                    continue
+                text = str(token).strip()
+                if not text:
+                    row[column] = math.nan
+                    continue
+                try:
+                    row[column] = float(text)
+                except ValueError:
+                    row[column] = text
+            rows.append(row)
+    return rows
 
 
 def _fmt_value(value: Any, spec: str) -> str:
@@ -1227,6 +1305,271 @@ def build_dv_scatter_figure(
     return fig
 
 
+def _summary_float(row: Mapping[str, Any], key: str) -> float:
+    """Coerce a summary-row entry to a float, returning ``nan`` if invalid."""
+    try:
+        return float(row.get(key, math.nan))
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def build_gamma_tradeoff_figure(
+    summary_rows: Sequence[Mapping[str, Any]],
+    *,
+    save_path: str | Path | None = None,
+    show: bool = False,
+) -> Figure:
+    """
+    Build the 1x2 gamma tradeoff figure (ToF and delta-v medians + IQR).
+
+    Parameters
+    ----------
+    summary_rows : sequence of mapping
+        Rows from ``summary.csv`` (or equivalent mappings with ``law``,
+        ``gamma``, median and quartile columns).
+    save_path : str or Path, optional
+        Save path; when given the figure is written at 300 dpi with a tight
+        bounding box and closed unless ``show=True``.
+    show : bool, optional
+        Show interactively when True. Default is False.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        Two-panel figure with log gamma axes and linear metric axes.
+    """
+    apply_style()
+    fig, axes = plt.subplots(1, 2, figsize=FIG_LARGE)
+
+    present: list[str] = []
+    for row in summary_rows:
+        law = str(row.get("law", "")).strip().lower()
+        if law and law not in present:
+            present.append(law)
+    ordered_laws = [law for law in PAPER_LAW_ORDER if law in present]
+    ordered_laws.extend(
+        sorted(law for law in present if law not in ordered_laws)
+    )
+
+    drew_any = False
+    for law in ordered_laws:
+        law_rows = [
+            row
+            for row in summary_rows
+            if str(row.get("law", "")).strip().lower() == law
+        ]
+        law_rows.sort(key=lambda row: _summary_float(row, "gamma"))
+        gamma = np.array(
+            [_summary_float(row, "gamma") for row in law_rows], dtype=float
+        )
+        tof_med = np.array(
+            [
+                _summary_float(row, "conv_total_tof_median_h")
+                for row in law_rows
+            ],
+            dtype=float,
+        )
+        tof_q25 = np.array(
+            [
+                _summary_float(row, "conv_total_tof_q25_h")
+                for row in law_rows
+            ],
+            dtype=float,
+        )
+        tof_q75 = np.array(
+            [
+                _summary_float(row, "conv_total_tof_q75_h")
+                for row in law_rows
+            ],
+            dtype=float,
+        )
+        dv_med = np.array(
+            [
+                _summary_float(row, "conv_total_dv_median_ms")
+                for row in law_rows
+            ],
+            dtype=float,
+        )
+        dv_q25 = np.array(
+            [
+                _summary_float(row, "conv_total_dv_q25_ms")
+                for row in law_rows
+            ],
+            dtype=float,
+        )
+        dv_q75 = np.array(
+            [
+                _summary_float(row, "conv_total_dv_q75_ms")
+                for row in law_rows
+            ],
+            dtype=float,
+        )
+        valid = (
+            np.isfinite(gamma)
+            & (gamma > 0.0)
+            & np.isfinite(tof_med)
+            & np.isfinite(tof_q25)
+            & np.isfinite(tof_q75)
+            & np.isfinite(dv_med)
+            & np.isfinite(dv_q25)
+            & np.isfinite(dv_q75)
+        )
+        if not np.any(valid):
+            continue
+        gamma = gamma[valid]
+        color = PAPER_LAW_COLORS.get(law, "black")
+        label = PAPER_LAW_LABELS.get(law, _display_name(law))
+        axes[0].plot(
+            gamma,
+            tof_med[valid],
+            color=color,
+            linewidth=1.3,
+            label=label,
+        )
+        axes[0].fill_between(
+            gamma,
+            tof_q25[valid],
+            tof_q75[valid],
+            color=color,
+            alpha=0.2,
+            linewidth=0.0,
+        )
+        axes[1].plot(
+            gamma, dv_med[valid], color=color, linewidth=1.3
+        )
+        axes[1].fill_between(
+            gamma,
+            dv_q25[valid],
+            dv_q75[valid],
+            color=color,
+            alpha=0.2,
+            linewidth=0.0,
+        )
+        drew_any = True
+
+    for ax in axes:
+        ax.set_xscale("log")
+        ax.set_xlabel(r"$\gamma$")
+    axes[0].set_ylabel("Total ToF (h)")
+    axes[1].set_ylabel(r"Total $\Delta v$ (m/s)")
+    if drew_any:
+        axes[0].legend(fontsize=8, loc="best")
+    else:
+        _placeholder(axes[0])
+    if save_path is not None or show:
+        finish_figure(fig, save_path=save_path, show=show)
+    return fig
+
+
+def build_gamma_iqlaw_scatter_figure(
+    gammas: Any,
+    tof_h: Any,
+    dv_ms: Any,
+    *,
+    percentiles: tuple[float, float] = DEFAULT_PLOT_PERCENTILES,
+    save_path: str | Path | None = None,
+    show: bool = False,
+) -> Figure:
+    """
+    Build the log-log IQ-law ToF-vs-delta-v scatter colored by gamma.
+
+    Parameters
+    ----------
+    gammas, tof_h, dv_ms : array-like
+        Matching 1D arrays of gamma, total ToF in hours, and total delta-v in
+        m/s for converged IQ-law runs.
+    percentiles : tuple of float, optional
+        Robust axis percentiles in log space. Default is ``(0.5, 99.5)``.
+    save_path : str or Path, optional
+        Save path; when given the figure is written at 300 dpi with a tight
+        bounding box and closed unless ``show=True``.
+    show : bool, optional
+        Show interactively when True. Default is False.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        Single-panel log-log scatter with colorcet rainbow colorbar and a
+        clipped-count annotation.
+    """
+    lower_pct, upper_pct = validate_percentiles(percentiles)
+    apply_style()
+    fig, ax = plt.subplots(1, 1, figsize=FIG_LARGE)
+    gamma_arr = np.asarray(gammas, dtype=float).reshape(-1)
+    tof_arr = np.asarray(tof_h, dtype=float).reshape(-1)
+    dv_arr = np.asarray(dv_ms, dtype=float).reshape(-1)
+    if not (gamma_arr.shape == tof_arr.shape == dv_arr.shape):
+        raise ValueError(
+            "gammas, tof_h, and dv_ms must have matching shapes."
+        )
+    mask = (
+        np.isfinite(gamma_arr)
+        & (gamma_arr > 0.0)
+        & np.isfinite(tof_arr)
+        & (tof_arr > 0.0)
+        & np.isfinite(dv_arr)
+        & (dv_arr > 0.0)
+    )
+    gamma_arr = gamma_arr[mask]
+    tof_arr = tof_arr[mask]
+    dv_arr = dv_arr[mask]
+    n_total = int(gamma_arr.size)
+    ax.set_xlabel("Total ToF (h)")
+    ax.set_ylabel(r"Total $\Delta v$ (m/s)")
+
+    if n_total == 0:
+        _placeholder(ax)
+    else:
+        x_limits = robust_limits(
+            tof_arr,
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            log=True,
+        )
+        y_limits = robust_limits(
+            dv_arr,
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            log=True,
+        )
+        inside = (
+            (tof_arr >= x_limits.lower)
+            & (tof_arr <= x_limits.upper)
+            & (dv_arr >= y_limits.lower)
+            & (dv_arr <= y_limits.upper)
+        )
+        shown = (
+            inside
+            if np.any(inside)
+            else np.ones(tof_arr.shape, dtype=bool)
+        )
+        scatter = ax.scatter(
+            tof_arr[shown],
+            dv_arr[shown],
+            c=np.log10(gamma_arr[shown]),
+            cmap=colorcet.cm["rainbow"],
+            s=7,
+            alpha=0.55,
+            linewidths=0,
+        )
+        fig.colorbar(scatter, ax=ax, label=r"$\log_{10}(\gamma)$")
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(x_limits.lower, x_limits.upper)
+        ax.set_ylim(y_limits.lower, y_limits.upper)
+        clipped = int(n_total - np.sum(inside))
+        _add_note(
+            ax,
+            f"{x_limits.annotation('x')}\n"
+            f"{y_limits.annotation('y')}\n"
+            f"shown {int(np.sum(inside))}/{n_total} "
+            f"({clipped} clipped)",
+        )
+    if save_path is not None or show:
+        finish_figure(fig, save_path=save_path, show=show)
+    return fig
+
+
 def build_success_figure(
     law: str,
     law_rows: Sequence[Mapping[str, Any]],
@@ -1724,6 +2067,9 @@ __all__ = [
     "LAW_DISPLAY_NAMES",
     "MAIN_MC_MAX_STEPS_DEFAULT",
     "METADATA_FILENAME",
+    "PAPER_LAW_COLORS",
+    "PAPER_LAW_LABELS",
+    "PAPER_LAW_ORDER",
     "SUMMARY_COLUMNS",
     "SUMMARY_CSV_FILENAME",
     "SUMMARY_TXT_FILENAME",
@@ -1734,6 +2080,8 @@ __all__ = [
     "GammaSweepRunResult",
     "aggregate_gamma_rows",
     "build_dv_scatter_figure",
+    "build_gamma_iqlaw_scatter_figure",
+    "build_gamma_tradeoff_figure",
     "build_metric_hist_figure",
     "build_ratio_hist_figure",
     "build_success_figure",
@@ -1746,6 +2094,7 @@ __all__ = [
     "law_csv_path",
     "law_log_path",
     "load_gamma_runs",
+    "load_summary_csv",
     "load_sweep_metadata",
     "max_steps_note",
     "metadata_path_for",

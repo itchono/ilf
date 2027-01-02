@@ -348,6 +348,11 @@ Script outputs:
   `base_cases.pdf` (2×3 Keplerian elements and impulse ball-and-stick), and
   `base_cases_cont.pdf` (continuous solid vs discrete dashed with a secondary top
   impulsive time axis and CLF panel).
+- `paper_gamma_figures.py`: E3 paper figures under `results/paper_assets/e3/` by default,
+  read from `results/mc_gamma/` — `gamma_tradeoff.pdf` (1×2 median + IQR ToF and delta-v
+  vs gamma for IMCCM/IQ-law/IM-Ilgen) and `gamma_iqlaw_scatter.pdf` (log-log IQ-law
+  converged ToF vs delta-v colored by `log10(gamma)` with colorcet rainbow, robust
+  0.5–99.5 percentile bounds, and clipped-count annotation).
 - `generate_cases.py`: cases CSV plus sibling `.meta.json`; `monte_carlo.py`: wide CSV
   schema above; `monte_carlo_postprocess.py`: legacy `mc_results.pdf`/`mc_est.pdf` or wide
   `summary.csv`/`summary.txt`/`problem_cases.csv` plus aggregate and problem-case PDFs;
