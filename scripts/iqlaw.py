@@ -19,6 +19,7 @@ import numpy as np
 
 from ilf.converters import keplerian_to_mee
 from ilf.guidance import IQLaw
+from ilf.nondim import LU
 from ilf.plotting import plot_elements, plot_impulse_stem
 from ilf.sim import propagate_discrete_guidance
 from ilf.trajectory import Trajectory
@@ -87,6 +88,13 @@ def main(argv: list[str] | None = None) -> None:
         },
         gamma=args.gamma,
     )
+    # plot the effectivity curve
+    mee0_nd = mee0.at[0].divide(LU)
+    meet_nd = meet.at[0].divide(LU)
+
+    iqlaw.plot_effectivity_scan(
+        mee0_nd, meet_nd, save_path=args.output_dir / "iqlaw_effectivity.pdf"
+    )
 
     impulses, clf_values = propagate_discrete_guidance(
         initial_state=mee0,
@@ -108,9 +116,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Converged: {final_clf < args.conv_tol}")
 
     table_path = args.output_dir / "iqlaw_table.tex"
-    table_path.write_text(
-        impulses.as_latex_table(clf_values) + "\n", encoding="utf-8"
-    )
+    table_path.write_text(impulses.as_latex_table(clf_values) + "\n", encoding="utf-8")
     print(f"Wrote {table_path}")
 
     if n_impulses > 0:

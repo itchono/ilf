@@ -113,7 +113,7 @@ GTO_ECC_TARGET = np.array(
     ]
 )
 
-DEFAULT_MAX_ACCEL = 3.0 / 700.0  # m/s^2
+DEFAULT_MAX_ACCEL = 0.001  # m/s^2
 DEFAULT_CONV_TOL = 1e-6
 DISCRETE_MAX_STEPS = 50
 QUICK_MAX_TIME_H = 1.0
@@ -198,9 +198,7 @@ CSV_COLUMNS = [
 def build_continuous_law(law_key: str) -> Any:
     """Construct a fresh continuous guidance law for ``law_key``."""
     if law_key == "ccm":
-        return CCM(
-            params={"k": 10.0, "kp": 100.0, "wp": 1.0, "rp_min": RP_MIN}
-        )
+        return CCM(params={"k": 10.0, "kp": 100.0, "wp": 1.0, "rp_min": RP_MIN})
     if law_key == "ilgen":
         return Ilgen(
             params={
@@ -326,16 +324,12 @@ def run_discrete_case(
         )
         sequence = j2_result.sequence
         clf_values = j2_result.clf_values
-        propagation_status = str(
-            j2_result.extras.get("propagation_status", "ok")
-        )
+        propagation_status = str(j2_result.extras.get("propagation_status", "ok"))
         extras.update(j2_result.extras)
         trajectory = j2_result.trajectory
         target_trajectory = j2_result.target_trajectory
         trajectory_source = str(
-            j2_result.metadata.get(
-                "trajectory_source", "j2_propagated_cartesian"
-            )
+            j2_result.metadata.get("trajectory_source", "j2_propagated_cartesian")
         )
     else:
         sequence, clf_values = propagate_discrete_guidance(
@@ -513,9 +507,7 @@ def build_comparison_row(
         "max_time_s": float(max_time_s),
         "continuous_wall_s": continuous_wall_s,
         "discrete_wall_s": discrete_wall_s,
-        "dv_ratio_continuous_to_discrete": compute_dv_ratio(
-            continuous, discrete
-        ),
+        "dv_ratio_continuous_to_discrete": compute_dv_ratio(continuous, discrete),
     }
     continuous_fields = {
         "continuous_converged": "converged",
@@ -532,9 +524,7 @@ def build_comparison_row(
         "continuous_initial_clf": "initial_clf",
     }
     for output_key, source_key in continuous_fields.items():
-        row[output_key] = (
-            None if continuous is None else continuous.get(source_key)
-        )
+        row[output_key] = None if continuous is None else continuous.get(source_key)
     discrete_fields = {
         "discrete_converged": "converged",
         "discrete_status": "status",
@@ -602,9 +592,7 @@ def write_metrics_csv(rows: list[dict[str, Any]], path: Path) -> None:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         for row in rows:
-            writer.writerow(
-                {key: _csv_value(row.get(key)) for key in CSV_COLUMNS}
-            )
+            writer.writerow({key: _csv_value(row.get(key)) for key in CSV_COLUMNS})
 
 
 def _clf_times_for_discrete(result: DiscreteResult) -> np.ndarray:
@@ -630,9 +618,8 @@ def save_pair_plots(
     apply_style()
     continuous_law, discrete_law = LAW_PAIRS[law_key]
     j2_enabled = bool(continuous_result.metadata.get("j2_enabled", False))
-    pair_title = (
-        f"{case_name}: {continuous_law}/{discrete_law}"
-        + (" (J2)" if j2_enabled else "")
+    pair_title = f"{case_name}: {continuous_law}/{discrete_law}" + (
+        " (J2)" if j2_enabled else ""
     )
     stem = f"{case_name}_{law_key}"
     paths: list[Path] = []
@@ -647,12 +634,8 @@ def save_pair_plots(
         )
     else:
         fig = plt.figure(figsize=FIG_LARGE)
-        ax_continuous = fig.add_subplot(
-            1, 2, 1, projection="3d", computed_zorder=False
-        )
-        ax_discrete = fig.add_subplot(
-            1, 2, 2, projection="3d", computed_zorder=False
-        )
+        ax_continuous = fig.add_subplot(1, 2, 1, projection="3d", computed_zorder=False)
+        ax_discrete = fig.add_subplot(1, 2, 2, projection="3d", computed_zorder=False)
         plot_trajectory_3d(
             continuous_result.trajectory,
             target=continuous_result.target_trajectory,
@@ -666,9 +649,7 @@ def save_pair_plots(
             discrete_result.trajectory,
             target=discrete_result.target_trajectory,
             impulses=(
-                j2_impulses
-                if j2_impulses is not None
-                else discrete_result.sequence
+                j2_impulses if j2_impulses is not None else discrete_result.sequence
             ),
             title="Impulsive (J2)" if j2_enabled else "Impulsive",
             ax=ax_discrete,
@@ -799,7 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_ACCEL,
         help=(
             "Constant thrust acceleration in m/s^2 for continuous runs. "
-            f"Default: 3/700 = {DEFAULT_MAX_ACCEL:.6g}."
+            f"Default: 0.001 = {DEFAULT_MAX_ACCEL:.6g}."
         ),
     )
     parser.add_argument(

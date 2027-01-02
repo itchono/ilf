@@ -312,9 +312,15 @@ class DiscreteGuidance(ContinuousGuidance):
                 period = 2 * jnp.pi * jnp.sqrt(sma**3)
 
                 bounds = (0.0, period)
+                varname = "Time from now (TU)"
 
-            case "kep" | "mee":
+            case "kep":
                 bounds = (0.0, 2 * jnp.pi)
+                varname = "True anomaly from now (rad)"
+
+            case "mee":
+                bounds = (0.0, 2 * jnp.pi)
+                varname = "True longitude from now (rad)"
 
         scan_points = jnp.linspace(bounds[0], bounds[1], num_points)
         effectivity_values = jnp.array(
@@ -322,11 +328,20 @@ class DiscreteGuidance(ContinuousGuidance):
         )
 
         best_pt = self.wait_for_max_effectivity(state, target)
+        best_effectivity = self.effectivity_scan_func(state, target, best_pt)
         fig, ax = plt.subplots(1, 1, figsize=FIG_SMALL)
-        ax.plot(scan_points, effectivity_values, label="Effectivity Scan")
-        ax.axvline(best_pt, color="red", linestyle="--", label="Max Effectivity Point")
-        ax.set_xlabel("Time-like Variable")
-        ax.set_ylabel("Effectivity")
+        ax.plot(scan_points, effectivity_values, label=r"$\dot{V}$")
+        ax.plot(best_pt, best_effectivity, "kD", label=r"$\min_\mathrm{orbit} \dot{V}$")
+        ax.axvline(best_pt, color="k", linestyle="--", alpha=0.5)
+        # label line
+        ax.text(
+            best_pt + 0.1,
+            best_effectivity
+            + 0.5 * (effectivity_values.max() - effectivity_values.min()),
+            rf"$\delta L = {best_pt:.2f}$ rad",
+            alpha=0.5,
+        )
+        ax.set_xlabel(varname)
         ax.legend()
         if save_path is not None or show:
             finish_figure(fig, save_path=save_path, show=show)
