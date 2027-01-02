@@ -342,6 +342,12 @@ Script outputs:
   (`trajectory`, `elements` 2×3, `phase`, `impulses`, `comparison`).
 - `continuous_comparison.py`: `comparison_metrics.csv` and per-pair trajectory, 2×3
   elements, CLF, control, and impulse PDFs.
+- `paper_single_case.py`: E1 paper assets under `results/paper_assets/e1/` by default —
+  `metrics.csv` (discrete gamma=100 and continuous max_accel=0.001 rows),
+  `iccm_table.tex`/`iqlaw_table.tex`/`impilgen_table.tex` (CLF column via `\num{...}`),
+  `base_cases.pdf` (2×3 Keplerian elements and impulse ball-and-stick), and
+  `base_cases_cont.pdf` (continuous solid vs discrete dashed with a secondary top
+  impulsive time axis and CLF panel).
 - `generate_cases.py`: cases CSV plus sibling `.meta.json`; `monte_carlo.py`: wide CSV
   schema above; `monte_carlo_postprocess.py`: legacy `mc_results.pdf`/`mc_est.pdf` or wide
   `summary.csv`/`summary.txt`/`problem_cases.csv` plus aggregate and problem-case PDFs;
