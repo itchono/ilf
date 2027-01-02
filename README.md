@@ -61,6 +61,7 @@ src/ilf/
     postprocess.py    Legacy and wide postprocessing, summaries, taxonomy, plots
     gamma_sweep.py    Gamma sweep runner, metadata, summaries, and plots
     mc_paper.py       E2 campaign summaries, est_dv_go estimator stats, paper figures
+    optimal.py        E9 phase-free orbit-element matching (DE/SLSQP, Lambert)
   utils/min_scalar.py Bounded scalar minimization used by effectivity timing
 scripts/              Standalone headless argparse CLI scripts (see below)
 tests/                Pytest suite
@@ -272,6 +273,77 @@ log–log ToF–Δv scatter; clipped ranges/counts are annotated, and success cu
 `converged/N` per gamma with the overall rate in the title. Plot bounds do not change
 computed summary statistics.
 
+### Optimal orbit-matching comparison (E9)
+
+`ilf.studies.optimal` implements a phase-free impulsive orbit-element-matching
+formulation adapted from the author's `miro` feasible-iterate optimizer
+(`miro/optimization.py`; ported with attribution and no runtime dependency).
+The target is the five modified equinoctial elements `(a, f, g, h, k)` from
+the paper target orbit; the final true longitude `L_f` is a free optimization
+variable, so terminal phase is not constrained. For `N` impulse slots the
+optimization vector has length `4N - 5`:
+
+```text
+x = [dt_1, ..., dt_N, dv_1(3), ..., dv_{N-2}(3), L_f]
+```
+
+The first `N - 2` impulses are free variables; the last two are determined by
+a Lambert transfer from the coast state at the `(N - 1)`-th impulse epoch to
+the target position at `L_f` and a terminal velocity match. Invalid or
+non-finite evaluations (including nonpositive final Lambert segments) return
+the penalty `1e9`; the Lambert leg is validated by propagation and required to
+have relative position residual `<= 1e-6`. Bounds are
+`dt_i in [0, T_max]` (default `T_max` = the IQ-law time of flight), free
+delta-v components in `[-max_dv_per_impulse, +max_dv_per_impulse]` (default
+`1200 m/s` per component), and `L_f in [0, 2*pi]`, with the linear constraint
+`sum(dt_i) <= T_max`. Internal math uses canonical units (times in `TU`,
+delta-vs in `LU/TU`, `mu = 1`) and all reported metrics are SI.
+
+`scripts/optimal_comparison.py` runs the paper test case (`KEP0`, `KEPT`,
+`gamma=100`, `N=5`) and compares:
+
+1. IQ-law baseline (`1811.17 m/s`, `3.3484 h`, final CLF `7.18e-7`, final max
+   scaled MEE error `9.54e-4`);
+2. IQ-law-projected feasible seed (first `N - 2` impulses and all wait times
+   kept, last two replaced by Lambert/velocity match at the IQ-law final
+   longitude; exact target match, seed delta-v `1825.41 m/s`);
+3. SLSQP gradient optimization seeded with the projected IQ-law vector;
+4. differential evolution with miro defaults (`popsize=64`, `maxiter=100`,
+   `init="sobol"`, `updating="deferred"`, `workers=1`, fixed `rng` seed) —
+   reported both raw and after explicit SLSQP polish with the same bounds and
+   linear constraint.
+
+The script defaults are `--gamma 100`, `--seed 0`, `--de-maxiter 100`,
+`--de-popsize 64`, `--workers 1`, `--max-dv-per-impulse 1200`,
+`--conv-tol 1e-6`, `--output-dir results/paper_assets/e9`, and `--quick` (a
+reduced-cost smoke configuration for tests). It writes under `--output-dir`:
+
+- `optimal_comparison_metrics.csv`: one row per method with `n_impulses`,
+  `n_effective_impulses` (impulses above `1 m/s`), total delta-v (m/s), ToF
+  (s/h), max impulse/component delta-v, final true longitude `final_L_rad`
+  and free-target value `L_f_rad`, `max_scaled_mee_error`
+  (`max(|da|/a_t, |df|, |dg|, |dh|, |dk|)`), minimum radius/altitude,
+  Lambert residual, final CLF (baseline only), success, iterations, function
+  evaluations, and runtime.
+- `optimal_solutions.npz`: canonical problem data, optimization vectors,
+  impulse times/delta-vs for every method, and the IQ-law CLF history.
+- `optimal_comparison_results.json`: settings, metrics, solution dictionaries,
+  and optimizer diagnostics/messages.
+- `optimal_comparison.pdf`: 2x3 figure using `FIG_LARGE`, no titles, explicit
+  colors (IQ-law `tab:orange`, DE-optimized `tab:blue`, IQ-law-seeded optimal
+  `tab:green`): panels 231-235 show Keplerian `a`, `e`, `i`, `Omega`, `omega`
+  vs time with black dashed target lines, and panel 236 shows impulse
+  magnitudes as ball-and-stick stems, with one shared legend.
+
+Notes and caveats: the optimization can find local optima; with fixed `N=5`
+slots, optimized solutions can place near-zero impulses in some slots (see
+`n_effective_impulses`); raw differential evolution can be worse than the
+IQ-law baseline; target phase is free in the optimized formulation; and the
+greedy IQ-law baseline does not enforce exact terminal element matching.
+Optimizer wall time is dominated by differential evolution (single worker;
+`workers=-1` must not be used with JAX); see the runtime column and the
+progress log for measured values.
+
 ## Setup
 
 Regular Python:
@@ -346,6 +418,10 @@ python scripts/gamma_sweep.py --cases results/cases_wide_10000.csv --n-cases 500
   --max-steps 200 --conv-tol 1e-6 --output-dir results/mc_gamma --resume
 python scripts/gamma_sweep.py --postprocess-only --law iccm \
   --output-dir results/mc_gamma
+
+# E9 optimal orbit-matching comparison (IQ-law vs DE and SLSQP-seeded)
+python scripts/optimal_comparison.py --gamma 100 --output-dir results/paper_assets/e9
+python scripts/optimal_comparison.py --quick --output-dir /tmp/ilf_e9
 ```
 
 Script outputs:
@@ -392,6 +468,11 @@ Script outputs:
   per-law `mc_<law>_{clf_dv,est_vs_actual,logratio}.pdf` (3.5×2.5 in, no
   titles, explicit law colors, converged rows, robust 0.5–99.5 bounds with
   clipped-count annotations) and combined 3×3 `mc_grid.pdf`.
+- `optimal_comparison.py`: E9 paper assets under `results/paper_assets/e9/` by default —
+  `optimal_comparison_metrics.csv`, `optimal_solutions.npz`,
+  `optimal_comparison_results.json`, and 2×3 `optimal_comparison.pdf`
+  (Keplerian elements and impulse ball-and-stick for IQ-law baseline,
+  DE-optimized, and IQ-law-seeded optimal solutions).
 - `generate_cases.py`: cases CSV plus sibling `.meta.json`; `monte_carlo.py`: wide CSV
   schema above; `monte_carlo_postprocess.py`: legacy `mc_results.pdf`/`mc_est.pdf` or wide
   `summary.csv`/`summary.txt`/`problem_cases.csv` plus aggregate and problem-case PDFs;
