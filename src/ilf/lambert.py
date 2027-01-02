@@ -4,10 +4,48 @@ import jax
 import jax.numpy as jnp
 
 
-@jax.jit(static_argnames=["revs"])
-def solve_lambert(r1, r2, tof, mu, revs: int = 0):
+@jax.jit(static_argnames=["revs", "is_low_path"])
+def solve_lambert(
+    r1, r2, tof, mu, revs: int = 0, is_low_path: bool = True
+):
+    """
+    Solve Lambert's problem with a simple interface to :func:`izzo2015`.
+
+    Parameters
+    ----------
+    r1, r2 : jax.Array
+        Initial and final position vectors.
+    tof : float
+        Time of flight.
+    mu : float
+        Gravitational parameter.
+    revs : int, optional
+        Number of complete revolutions. Default is 0.
+    is_low_path : bool, optional
+        Select the low-path solution when two multi-rev paths exist.
+        Default is ``True`` (the original behavior).
+
+    Returns
+    -------
+    v1, v2 : jax.Array
+        Initial and final velocity vectors.
+
+    Notes
+    -----
+    Infeasible multi-revolution inputs are not rejected by the solver and may
+    produce non-finite or incorrect branches. Callers should validate the
+    solution by propagating ``(r1, v1)`` for ``tof``.
+    """
     # simpler interface to izzo2015
-    v1, v2 = izzo2015(mu, r1, r2, tof, M=revs, is_prograde=True, is_low_path=True)
+    v1, v2 = izzo2015(
+        mu,
+        r1,
+        r2,
+        tof,
+        M=revs,
+        is_prograde=True,
+        is_low_path=is_low_path,
+    )
     return v1, v2
 
 

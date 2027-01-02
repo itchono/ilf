@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 import jax
@@ -7,14 +8,14 @@ import jax.numpy as jnp
 from matplotlib import pyplot as plt
 
 from ..converters import (
-    keplerian_to_cartesian,
-    mee_to_cartesian,
     mee_to_keplerian,
     rot_inertial_lvlh,
     rot_lvlh_inertial,
 )
 from ..gve import gve_kep, gve_mee
 from ..orbit import propagate_lagrange_cart, sma_from_state, time_since_periapsis
+from ..plotting import FIG_SMALL, apply_style, finish_figure
+from ..states import to_cartesian
 from ..utils.min_scalar import minimize_scalar_bounded
 
 
@@ -262,21 +263,48 @@ class DiscreteGuidance(ContinuousGuidance):
             case "kep":
                 theta = var  # true anomaly from now
                 propagated_state = jnp.concatenate(
-                    [state[:5], jnp.array([theta + state[6]])]
+                    [state[:5], jnp.array([theta + state[5]])]
                 )
 
             case "mee":
                 truelong = var  # true longitude from now
                 propagated_state = jnp.concatenate(
-                    [state[:5], jnp.array([truelong + state[6]])]
+                    [state[:5], jnp.array([truelong + state[5]])]
                 )
 
         return self.effectivity(propagated_state, target)
 
     def plot_effectivity_scan(
-        self, state: jax.Array, target: jax.Array, num_points: int = 100
+        self,
+        state: jax.Array,
+        target: jax.Array,
+        num_points: int = 100,
+        save_path: str | Path | None = None,
+        show: bool = False,
     ):
-        plt.style.use("ilf.plotstyle")
+        """
+        Plot effectivity over the next orbit and return the figure.
+
+        Parameters
+        ----------
+        state : jax.Array
+            Current canonical state.
+        target : jax.Array
+            Canonical target state.
+        num_points : int, optional
+            Number of scan samples. Default is 100.
+        save_path : str or Path, optional
+            If given, save the figure immediately (300 dpi, tight bounding
+            box) and close it unless ``show=True``.
+        show : bool, optional
+            Show interactively when True. Default is False (headless).
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The created figure.
+        """
+        apply_style()
 
         match self.state_type:
             case "cartesian":
@@ -284,9 +312,15 @@ class DiscreteGuidance(ContinuousGuidance):
                 period = 2 * jnp.pi * jnp.sqrt(sma**3)
 
                 bounds = (0.0, period)
+                varname = "Time from now (TU)"
 
-            case "kep" | "mee":
+            case "kep":
                 bounds = (0.0, 2 * jnp.pi)
+                varname = "True anomaly from now (rad)"
+
+            case "mee":
+                bounds = (0.0, 2 * jnp.pi)
+                varname = "True longitude from now (rad)"
 
         scan_points = jnp.linspace(bounds[0], bounds[1], num_points)
         effectivity_values = jnp.array(
@@ -294,13 +328,24 @@ class DiscreteGuidance(ContinuousGuidance):
         )
 
         best_pt = self.wait_for_max_effectivity(state, target)
-        _, ax = plt.subplots(1, 1, figsize=(3.5, 2.5))
-        ax.plot(scan_points, effectivity_values, label="Effectivity Scan")
-        ax.axvline(best_pt, color="red", linestyle="--", label="Max Effectivity Point")
-        ax.set_xlabel("Time-like Variable")
-        ax.set_ylabel("Effectivity")
+        best_effectivity = self.effectivity_scan_func(state, target, best_pt)
+        fig, ax = plt.subplots(1, 1, figsize=FIG_SMALL)
+        ax.plot(scan_points, effectivity_values, label=r"$\dot{V}$")
+        ax.plot(best_pt, best_effectivity, "kD", label=r"$\min_\mathrm{orbit} \dot{V}$")
+        ax.axvline(best_pt, color="k", linestyle="--", alpha=0.5)
+        # label line
+        ax.text(
+            best_pt + 0.1,
+            best_effectivity
+            + 0.5 * (effectivity_values.max() - effectivity_values.min()),
+            rf"$\delta L = {best_pt:.2f}$ rad",
+            alpha=0.5,
+        )
+        ax.set_xlabel(varname)
         ax.legend()
-        plt.show()
+        if save_path is not None or show:
+            finish_figure(fig, save_path=save_path, show=show)
+        return fig
 
     def wait_for_max_effectivity(self, state: jax.Array, target: jax.Array) -> float:
         """
@@ -351,16 +396,11 @@ class DiscreteGuidance(ContinuousGuidance):
         if self.state_type == "cartesian":
             # impulse is already in inertial frame
             return impulse
-        else:
-            # rotate from LVLH frame (GVE) to inertial frame (dynamics)
-            cart_state = (
-                mee_to_cartesian(state, mu=1.0)
-                if self.state_type == "mee"
-                else keplerian_to_cartesian(state, mu=1.0)
-            )
 
-            C_IO = rot_inertial_lvlh(cart_state)
-            return C_IO @ impulse
+        # rotate from LVLH frame (GVE) to inertial frame (dynamics)
+        cart_state = to_cartesian(state, self.state_type)
+        C_IO = rot_inertial_lvlh(cart_state)
+        return C_IO @ impulse
 
     def calculate_wait(self, state: jax.Array, target: jax.Array) -> float:
         """

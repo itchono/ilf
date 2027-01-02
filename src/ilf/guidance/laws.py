@@ -55,11 +55,14 @@ class ICCM(CCMDef, DiscreteGuidance):
 @register_guidance_law
 class Ilgen(IlgenDef, ContinuousGuidance):
     """
-    Ilgen guidance law based on Keplerian elements.
+    Ilgen guidance law based on modified equinoctial elements.
 
     Params
     ------
     W: 5x5 SPD matrix
+    kp: float
+    wp: float
+    rp_min: float
 
     """
 
@@ -67,11 +70,14 @@ class Ilgen(IlgenDef, ContinuousGuidance):
 @register_guidance_law
 class ImpIlgen(IlgenDef, DiscreteGuidance):
     """
-    Impulsive Ilgen guidance law based on Keplerian elements.
+    Impulsive Ilgen guidance law based on modified equinoctial elements.
 
     Params
     ------
     W: 5x5 SPD matrix
+    kp: float
+    wp: float
+    rp_min: float
 
     """
 
