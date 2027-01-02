@@ -18,6 +18,8 @@ dependencies = [
     "typing-extensions==4.16.0",
     "matplotlib",
     "tqdm",
+    "scipy==1.18.1",
+    "colorcet==3.2.1",
 ]
 
 [build-system]

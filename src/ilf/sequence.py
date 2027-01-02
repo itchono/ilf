@@ -318,6 +318,10 @@ class ImpulseSequence:
         """
         Generate a LaTeX table representation of the impulse sequence.
 
+        The CLF column (when provided) formats each value with
+        ``siunitx``'s ``\\num{...}``; the trailing total-row CLF cell stays
+        empty and is not wrapped, so the table compiles under ``siunitx``.
+
         """
         if clf_values is None:
             heading = r"        Impulse \#       & {Wait Time \\ ({\unit{\second}})} & {Impulse \(\Delta v\) \\ (\unit{\meter\per\second})} \\ "
@@ -333,10 +337,10 @@ class ImpulseSequence:
             heading = r"        Impulse \#       & {Wait Time \\ ({\unit{\second}})} & {Impulse \(\Delta v\) \\ (\unit{\meter\per\second})} & {Value of CLF \\ After Impulse \\ (Nondimensional)} \\ "
 
             rows = [
-                rf"        \text{{(Initial)}} &            &         & {clf_values[0]:.4e} \\"
+                rf"        \text{{(Initial)}} &            &         & \num{{{clf_values[0]:.4e}}} \\"
             ]
             rows.extend(
-                f"        {index}                & {wait_time:.2f}    & {dv:.2f}  & {value:.4e} \\\\"
+                f"        {index}                & {wait_time:.2f}    & {dv:.2f}  & \\num{{{value:.4e}}} \\\\"
                 for index, (wait_time, dv, value) in enumerate(
                     zip(self.wait_times, self.impulse_dvs, clf_values[1:], strict=True),
                     start=1,
@@ -358,7 +362,7 @@ class ImpulseSequence:
 
         return "\n".join(
             [
-                r"\begin{tblr}{row{2-Z}={mode=dmath},column{4}={cmd=\num},row{1}={font=\bfseries,cmd={}}, colspec={crrr}}",
+                r"\begin{tblr}{row{2-Z}={mode=dmath},row{1}={font=\bfseries,cmd={}}, colspec={crrr}}",
                 "        \\toprule",
                 heading,
                 "        \\midrule",

@@ -319,10 +319,10 @@ python scripts/gamma_sweep.py --postprocess-only --law iccm \
 
 Script outputs:
 
-- `impilgen.py`: concise stdout metrics and, when impulses are produced,
+- `impilgen.py`: concise stdout metrics, a LaTeX impulse table
+  (`impilgen_table.tex`; includes the CLF column), and, when impulses are produced,
   `impilgen_trajectory.pdf`, `impilgen_elements.pdf` (2×3 MEE grid, chaser vs target), and
-  `impilgen_impulses.pdf` (ball-and-stick stem) in `--output-dir` (no LaTeX table; no
-  blocking display).
+  `impilgen_impulses.pdf` (ball-and-stick stem) in `--output-dir` (no blocking display).
 - `iqlaw.py`, `iccm.py`: concise stdout metrics, a LaTeX impulse table
   (`iqlaw_table.tex`, `iccm_table.tex`; both include the CLF column), and headless
   `*_trajectory.pdf`, `*_elements.pdf` (2×3 MEE for IQLaw, Keplerian for ICCM, chaser vs

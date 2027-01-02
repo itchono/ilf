@@ -39,7 +39,7 @@ def test_cli_parsing_and_law_selection(comparison_module):
     module = comparison_module
     args = module.parse_args([])
     assert args.output_dir == Path("outputs")
-    assert args.max_accel == pytest.approx(3.0 / 700.0)
+    assert args.max_accel == pytest.approx(0.001)
     assert args.conv_tol == pytest.approx(1e-6)
     assert args.max_time is None
     assert args.j2 is False
@@ -120,7 +120,7 @@ def test_summary_helpers_and_ratio_rules(comparison_module):
         continuous,
         discrete,
         j2=False,
-        max_accel=3.0 / 700.0,
+        max_accel=0.001,
         conv_tol=1e-6,
         max_time_s=900000.0,
         continuous_wall_s=1.5,

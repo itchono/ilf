@@ -31,7 +31,7 @@ def _simple_sequence() -> ImpulseSequence:
 
 @pytest.mark.parametrize(
     ("script_name", "has_table"),
-    [("iccm", True), ("iqlaw", True), ("impilgen", False)],
+    [("iccm", True), ("iqlaw", True), ("impilgen", True)],
 )
 def test_baseline_scripts_write_element_and_impulse_pdfs(
     tmp_path, monkeypatch, script_name, has_table

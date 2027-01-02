@@ -205,6 +205,35 @@ def test_as_latex_table_total_row_has_clf_placeholder_cell():
     assert len(cells_without_clf) == 3
 
 
+def test_as_latex_table_clf_values_use_explicit_num_and_compile_safe():
+    seq = _circular_sequence([100.0, 200.0])
+    clf_values = np.array([1.0, 0.1, 0.01])
+    table = seq.as_latex_table(clf_values=clf_values)
+
+    # No column-level \num command (it would wrap the empty total cell).
+    assert r"column{4}={cmd=\num}" not in table
+    assert r"\num{}" not in table
+
+    rows = table.splitlines()
+    initial = next(line for line in rows if r"\text{(Initial)}" in line)
+    assert r"& \num{1.0000e+00} \\" in initial
+    step1 = next(line for line in rows if line.strip().startswith("1 "))
+    step2 = next(line for line in rows if line.strip().startswith("2 "))
+    assert r"& \num{1.0000e-01} \\" in step1
+    assert r"& \num{1.0000e-02} \\" in step2
+
+    total = next(line for line in rows if r"\text{(Total)}" in line)
+    cells = total.split(r"\\")[0].split("&")
+    assert len(cells) == 4
+    assert cells[-1].strip() == ""
+    assert r"\num" not in total
+
+    # Without CLF the table remains a plain three-column table.
+    plain = seq.as_latex_table()
+    assert r"\num" not in plain
+    assert r"column{4}" not in plain
+
+
 def test_to_trajectory_helper():
     seq = _circular_sequence([100.0, 200.0])
     defaults = seq.to_trajectory(n_samples=11)
