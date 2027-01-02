@@ -40,7 +40,7 @@ src/ilf/
   plotting.py         Headless-safe Matplotlib helpers and standard ILF figure sizes
   plotstyle.mplstyle  Bundled publication plot style
   j2.py               J2 acceleration/secular rates, adaptive diffrax propagation, J2 sampling
-  rendezvous.py       Two-body rendezvous workflow, RendezvousConfig, terminal J2 evaluator
+  rendezvous.py       Two-body rendezvous workflow, RendezvousConfig, terminal J2 evaluator, J2 case presets
   guidance/
     framework.py      ContinuousGuidance / DiscreteGuidance (effectivity scan, wait, impulse)
     ccm.py            CCM / ICCM Cartesian CLF definition
@@ -148,6 +148,13 @@ stop active continuation without applying the failed impulse, report
 `propagation_status`, and set `converged=False`. There are no separation or target-drift
 diagnostics for the fixed-target orbit-transfer case.
 
+`scripts/paper_j2_fixed_target.py` runs the lower-inclination `strong50` case (from the
+shared `J2_RENDEZVOUS_CASES` preset in `ilf.rendezvous`) with a fixed target
+(`propagate_target=False`), `gamma=100`, `max_steps=50`, and `conv_tol=1e-6`, comparing J2
+off (`7` impulses, `2011.59 m/s`, `6.889 h`, CLF `2.514e-7`) and J2 on (`11` impulses,
+`2043.38 m/s`, `11.113 h`, CLF `4.094e-7`). It writes a 2x3 Keplerian/CLF paper figure and
+metrics CSV under `results/paper_assets/j2/`.
+
 `propagate_continuous_guidance(...)` (`ilf.sim.continuous_sim`) integrates MEE dynamics
 `x_dot = A(x) @ (u_thrust + u_j2) + b(x)` with diffrax and returns a `ContinuousResult`
 (statuses `converged`, `max_time`, `max_steps`, `nonfinite`, `solver_failed`, integrated
@@ -173,10 +180,23 @@ and hybrid run the J2 IQLaw stage once and reuse it for two terminal Lambert str
 a two-body-target baseline and a secular-J2 aim-ahead plan. Aim-ahead is a first-order
 approximation, not a guaranteed improvement: it improves target prediction for
 `strong50`/`high70` but worsens it for `paper` in the verified matrix. `direct` mode runs
-phase-aware J2 IQLaw with no Lambert terminal. `scripts/iqlaw_rendezvous.py` provides the
+phase-aware J2 IQLaw with no Lambert terminal. The named case presets are shared through
+`ilf.rendezvous.J2_RENDEZVOUS_CASES` and `get_j2_rendezvous_case(name)` (copied states;
+all presets keep periapsis above `6878 km`). `scripts/iqlaw_rendezvous.py` provides the
 two-body equivalent workflow (`RendezvousConfig`, `run_rendezvous`) for hybrid,
 traditional, and direct modes. `RendezvousConfig` is Earth-only (`mu` must equal
 `MU_EARTH`).
+
+`scripts/paper_j2_rendezvous_assets.py` reads the current 15-row J2 rendezvous matrix CSV
+and writes the compact E7 paper assets under `results/paper_assets/j2/`:
+`j2_rendezvous_table.tex` (group-wrapped `\scriptsize` `tblr` fragment with the six
+terminal baseline/aim rows and aim-minus-baseline deltas for separation, total delta-v,
+and prediction error — direct rows and other columns stay in CSV),
+`j2_rendezvous_compact.csv` (all matrix rows with a reduced column set including direct),
+and the full merged-Lambert `j2_rendezvous_phase.pdf` sample plot for `paper`/`hybrid`
+(merged IQLaw + terminal `dv1`/`dv2` impulse sequence propagated under J2 with
+`sample_j2_trajectory`) plus `j2_rendezvous_phase_history.csv` and
+`j2_rendezvous_phase_trajectory.npz`. `--skip-phase` regenerates only the table/CSV.
 
 `evaluate_j2_terminal_rendezvous` evaluates a terminal Lambert leg with actual J2
 propagation and reports separation, velocity error, phase difference, target prediction
@@ -422,6 +442,13 @@ python scripts/gamma_sweep.py --postprocess-only --law iccm \
 # E9 optimal orbit-matching comparison (IQ-law vs DE and SLSQP-seeded)
 python scripts/optimal_comparison.py --gamma 100 --output-dir results/paper_assets/e9
 python scripts/optimal_comparison.py --quick --output-dir /tmp/ilf_e9
+
+# Paper assets: merged two-body rendezvous, J2 fixed target, J2 rendezvous table/phase
+python scripts/paper_rendezvous_assets.py --output-dir results/paper_assets/rendezvous
+python scripts/paper_j2_fixed_target.py --output-dir results/paper_assets/j2
+python scripts/paper_j2_rendezvous_assets.py \
+  --metrics-csv results/j2_rendezvous/current/j2_rendezvous_metrics.csv \
+  --output-dir results/paper_assets/j2
 ```
 
 Script outputs:
@@ -473,6 +500,22 @@ Script outputs:
   `optimal_comparison_results.json`, and 2×3 `optimal_comparison.pdf`
   (Keplerian elements and impulse ball-and-stick for IQ-law baseline,
   DE-optimized, and IQ-law-seeded optimal solutions).
+- `paper_rendezvous_assets.py`: merged two-body rendezvous paper assets under
+  `results/paper_assets/rendezvous/` by default — 1×3 `rendezvous_phase.pdf` (wrapped
+  phase difference, separation on log scale, augmented target-SMA offset vs time; hybrid
+  `tab:blue`, traditional `tab:orange`, representative direct `k=0.05` `tab:green`;
+  guardrail direct `k=0.005` excluded from the figure), `rendezvous_metrics.csv`
+  (mode, `k`, impulses, delta-v, ToF, final separation/phase/velocity error, note, all
+  four runs including the `k=0.005` guardrail), and
+  `rendezvous_phase_histories.csv`/`.npz`.
+- `paper_j2_fixed_target.py`: strong50 fixed-target J2 off/on paper assets under
+  `results/paper_assets/j2/` by default — 2×3 `j2_fixed_target.pdf` (Keplerian
+  `a/e/i/Omega/omega` with wrapped angles, target black dashed, semilog CLF, explicit
+  `tab:blue`/`tab:orange`) and `j2_fixed_target_metrics.csv`.
+- `paper_j2_rendezvous_assets.py`: E7 J2 rendezvous paper assets under
+  `results/paper_assets/j2/` by default — `j2_rendezvous_table.tex`,
+  `j2_rendezvous_compact.csv`, full merged-Lambert `j2_rendezvous_phase.pdf`,
+  `j2_rendezvous_phase_history.csv`, and `j2_rendezvous_phase_trajectory.npz`.
 - `generate_cases.py`: cases CSV plus sibling `.meta.json`; `monte_carlo.py`: wide CSV
   schema above; `monte_carlo_postprocess.py`: legacy `mc_results.pdf`/`mc_est.pdf` or wide
   `summary.csv`/`summary.txt`/`problem_cases.csv` plus aggregate and problem-case PDFs;
