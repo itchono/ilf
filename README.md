@@ -60,6 +60,7 @@ src/ilf/
     legacy.py         Legacy 16/18-column constants and draw/row helpers
     postprocess.py    Legacy and wide postprocessing, summaries, taxonomy, plots
     gamma_sweep.py    Gamma sweep runner, metadata, summaries, and plots
+    mc_paper.py       E2 campaign summaries, est_dv_go estimator stats, paper figures
   utils/min_scalar.py Bounded scalar minimization used by effectivity timing
 scripts/              Standalone headless argparse CLI scripts (see below)
 tests/                Pytest suite
@@ -230,6 +231,28 @@ with an ideal line and a `±1σ_ln` geometric wedge (labeled with GSD) with the 
 `ln(ratio)` histogram and scaled normal fit. Plot bounds/annotations do not alter computed
 summary statistics or CSV data.
 
+`scripts/mc_campaign_stats.py` (`ilf.studies.mc_paper`) summarizes a wide campaign
+(e.g. the E2 `gamma=100`, `max_steps=200` run in `results/mc_wide_g100_s200/`) and
+writes `summary.csv`/`summary.txt` (per-law status counts, success rate, and
+conditional converged plus finite-all quantiles for delta-v, ToF, and impulse
+count) and `estimator_stats.csv`. Estimator statistics evaluate the Q-law
+`est_dv_go` estimate for every law (not only ICCM/IQLaw) via the shared
+`estimate_dv_ms` helper using global `LU`/`TU` scaling, and report per-law
+`N_converged`, `N_finite_all`, geometric mean ratio
+`mu_g = exp(mean(ln(est/actual)))`, `GSD = exp(std(ln(est/actual)))`, median
+and mean ratios, and mean/median actual and estimated delta-v; converged rows
+are primary and finite-all rows (including finite non-converged metrics) are
+included as a reference. `scripts/paper_mc_figures.py` writes the E2 3x3 paper
+figure grid under `results/paper_assets/e2/`: per-law 3.5x2.5 in
+`mc_<law>_clf_dv.pdf` (initial CLF vs total delta-v, log x),
+`mc_<law>_est_vs_actual.pdf` (log-log estimated vs actual delta-v with identity
+line and `+/-1 sigma_ln` geometric wedge around `mu_g`), and
+`mc_<law>_logratio.pdf` (`ln(est/actual)` histogram with scaled normal fit and
+mean line), plus `mc_grid.pdf` (3x3 grid with row/column labels). Panels use
+converged rows, explicit law colors (IMCCM `tab:blue`, IQ-law `tab:orange`,
+IM-Ilgen `tab:green`), no titles, and robust 0.5-99.5 percentile bounds with
+clipped-count annotations.
+
 `scripts/gamma_sweep.py` (`ilf.studies.gamma_sweep`) runs a shared geometric gamma grid
 (default 15 points, `np.geomspace(5, 2000, 15)`) across laws on the first `--n-cases`
 (default 500) rows of the cases CSV. **The gamma sweep defaults to `max_steps=200` while
@@ -310,6 +333,14 @@ python scripts/monte_carlo.py --law iqlaw --limit 3 --cases results/cases_wide_1
 python scripts/monte_carlo_postprocess.py results/mc_wide/all_laws.csv \
   --output-dir results/mc_wide/post
 
+# E2 paper campaign (all laws at gamma=100, max_steps=200), stats, and figures
+python scripts/monte_carlo.py --law iccm --gamma 100 --max-steps 200 \
+  --conv-tol 1e-6 --cases results/cases_wide_10000.csv --resume \
+  --output results/mc_wide_g100_s200/iccm_gamma100.csv
+python scripts/mc_campaign_stats.py --input-dir results/mc_wide_g100_s200
+python scripts/paper_mc_figures.py --input-dir results/mc_wide_g100_s200 \
+  --output-dir results/paper_assets/e2
+
 # Gamma sweep and postprocess-only regeneration
 python scripts/gamma_sweep.py --cases results/cases_wide_10000.csv --n-cases 500 \
   --max-steps 200 --conv-tol 1e-6 --output-dir results/mc_gamma --resume
@@ -353,6 +384,14 @@ Script outputs:
   vs gamma for IMCCM/IQ-law/IM-Ilgen) and `gamma_iqlaw_scatter.pdf` (log-log IQ-law
   converged ToF vs delta-v colored by `log10(gamma)` with colorcet rainbow, robust
   0.5–99.5 percentile bounds, and clipped-count annotation).
+- `mc_campaign_stats.py`: campaign summary outputs (`summary.csv`,
+  `summary.txt`, `estimator_stats.csv`) for a combined wide CSV or campaign
+  directory (default `results/mc_wide_g100_s200/`).
+- `paper_mc_figures.py`: E2 estimator/CLF paper figures under
+  `results/paper_assets/e2/` by default, read from `results/mc_wide_g100_s200/` —
+  per-law `mc_<law>_{clf_dv,est_vs_actual,logratio}.pdf` (3.5×2.5 in, no
+  titles, explicit law colors, converged rows, robust 0.5–99.5 bounds with
+  clipped-count annotations) and combined 3×3 `mc_grid.pdf`.
 - `generate_cases.py`: cases CSV plus sibling `.meta.json`; `monte_carlo.py`: wide CSV
   schema above; `monte_carlo_postprocess.py`: legacy `mc_results.pdf`/`mc_est.pdf` or wide
   `summary.csv`/`summary.txt`/`problem_cases.csv` plus aggregate and problem-case PDFs;
